@@ -13,7 +13,7 @@ cc -O2 -shared -fPIC -w -DAES_128 $JI -I$N/aes -I$N/crypto -I$N/argon2/include -
   $N/luks/edsluks.c $N/luks/edsluks_xts.c $N/aes/aeskey.c $N/aes/aescrypt.c $N/aes/aestab.c $N/argon2/src/argon2.c $N/argon2/src/core.c \
   $N/argon2/src/encoding.c $N/argon2/src/ref.c $N/argon2/src/thread.c $N/argon2/src/blake2/blake2b.c -o "$OUT/libedsluks.dylib"
 cc -O2 -shared -fPIC -w $JI -I$N/lwext4/include -I$N/ext4 $(cat $N/ext4/lwext4_defs.txt) $(ls $N/lwext4/src/*.c | grep -v mkfs) \
-  $N/ext4/edsext4_core.c $N/ext4/edsext4_jni.c -o "$OUT/libedsext4.dylib"
+  $N/ext4/edsext4_core.c $N/ext4/edsext4_journal.c $N/ext4/edsext4_jni.c -o "$OUT/libedsext4.dylib"
 FS=$R/app/src/main/java/com/sovworks/eds/fs
 "$J/bin/javac" -nowarn -d "$OUT/cls" $R/app/src/main/java/com/sovworks/eds/luks2/*.java $FS/RandomAccessIO.java $FS/DataInput.java \
   $FS/DataOutput.java $FS/RandomStorageAccess.java $FS/ext4/Ext4Native.java $HERE/Luks2Info.java \

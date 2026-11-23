@@ -1,5 +1,5 @@
 /*
- * EDS ext2/3/4 driver core (read-only), built on lwext4.
+ * EDS ext2/3/4 driver core (read-only), built on lwext4. Journal replay: edsext4_journal.c.
  * Copyright (C) 2026 EDS Lite contributors. GPLv2+.
  *
  * The core knows nothing about JNI. The volume is accessed through a
@@ -35,8 +35,23 @@ typedef struct {
 	int64_t mtime;     /* seconds since epoch */
 } edsext4_stat;
 
-/* Mounts read-only. On failure returns NULL and stores errno in *err. */
+/* Mounts read-only. On failure returns NULL and stores errno in *err.
+ * If the volume was not unmounted cleanly, the committed journal transactions are replayed into
+ * an in-memory overlay (the device is not written). A journal that can't be replayed fails the
+ * mount (EUCLEAN: corrupt, ENOTSUP: e.g. fast commits / external journal) unless
+ * EDSEXT4_SKIP_JOURNAL is given, which shows the last checkpointed state instead. */
 edsext4_vol *edsext4_mount(edsext4_read_fn rd, void *ctx, uint64_t size_bytes, int *err);
+#define EDSEXT4_SKIP_JOURNAL 1
+edsext4_vol *edsext4_mount2(edsext4_read_fn rd, void *ctx, uint64_t size_bytes, int flags, int *err);
+
+typedef struct {
+	int needed_recovery;       /* the volume was not unmounted cleanly */
+	int replayed;              /* the journal was replayed into the overlay */
+	uint32_t transactions;     /* committed transactions replayed */
+	uint64_t blocks;           /* distinct blocks in the overlay */
+	uint32_t revoked;          /* logged blocks skipped because of revoke records */
+} edsext4_journal_info;
+void edsext4_get_journal_info(edsext4_vol *v, edsext4_journal_info *ji);
 void edsext4_umount(edsext4_vol *v);
 
 /* Paths are relative to the volume root; "" or "/" is the root. Symbolic links are followed,
@@ -49,6 +64,14 @@ int edsext4_stat_path(edsext4_vol *v, const char *path, edsext4_stat *st);
  * Stops and returns cb's value if it is non-zero. */
 typedef int (*edsext4_dirent_cb)(void *ctx, const char *name, size_t name_len, const edsext4_stat *st);
 int edsext4_list(edsext4_vol *v, const char *path, edsext4_dirent_cb cb, void *ctx);
+/* flags: EDSEXT4_LIST_BROKEN_LINKS also reports links that don't resolve (broken, loops), as
+ * EDSEXT4_T_OTHER | EDSEXT4_F_SYMLINK with the link's own size/mtime. */
+#define EDSEXT4_LIST_BROKEN_LINKS 1
+int edsext4_list2(edsext4_vol *v, const char *path, int flags, edsext4_dirent_cb cb, void *ctx);
+
+/* Reads the target of the symbolic link at path (the last component is not followed). Returns the
+ * target length (may exceed len: then it is truncated; no terminating 0) or -errno. */
+int64_t edsext4_readlink(edsext4_vol *v, const char *path, char *buf, size_t len);
 
 edsext4_file *edsext4_open(edsext4_vol *v, const char *path, int *err);
 /* Returns bytes read (0 at EOF) or -errno. */

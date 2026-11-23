@@ -104,6 +104,7 @@ add_library( edsext4
              SHARED
              ${LWEXT4_SRC}
              src/main/native/ext4/edsext4_core.c
+             src/main/native/ext4/edsext4_journal.c
              src/main/native/ext4/edsext4_jni.c )
 target_include_directories( edsext4 PRIVATE src/main/native/lwext4/include src/main/native/ext4 )
 target_compile_definitions( edsext4 PRIVATE

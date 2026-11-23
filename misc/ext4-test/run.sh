@@ -6,7 +6,7 @@ OUT=${TMPDIR:-/tmp}/edsext4-test; rm -rf "$OUT"; mkdir -p "$OUT/src/sub/deeper"
 MKE2FS=$(brew --prefix e2fsprogs 2>/dev/null)/sbin/mke2fs; [ -x "$MKE2FS" ] || MKE2FS=mke2fs
 cc -O1 -g -fsanitize=address,undefined -Wall -I"$N/lwext4/include" -I"$N/ext4" \
    $(cat "$N/ext4/lwext4_defs.txt") \
-   "$N"/lwext4/src/*.c "$N/ext4/edsext4_core.c" "$HERE/ext4walk.c" -o "$OUT/ext4walk"
+   "$N"/lwext4/src/*.c "$N/ext4/edsext4_core.c" "$N/ext4/edsext4_journal.c" "$HERE/ext4walk.c" -o "$OUT/ext4walk"
 # test data: empty, tiny, multi-block, sparse, many entries (forces htree), unicode
 : > "$OUT/src/empty"; echo hello > "$OUT/src/tiny.txt"
 head -c 5000000 /dev/urandom > "$OUT/src/sub/random.bin"

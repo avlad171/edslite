@@ -4,6 +4,8 @@
  *
  * Safety model:
  *  - lwext4 is mounted with read_only=true.
+ *  - An uncleanly unmounted volume is shown with its journal replayed into an in-memory overlay
+ *    below lwext4's block cache (edsext4_journal.c); the device itself is not touched.
  *  - Independently of that, the block device write callback always fails
  *    with EROFS, so no code path in lwext4 can modify the volume.
  *  - lwext4 keeps global state (device + mount-point tables), so every call
@@ -26,6 +28,7 @@
 #include "ext4_fs.h"
 #include "ext4_inode.h"
 #include "ext4_super.h"
+#include "edsext4_journal.h"
 
 #define PH_BSIZE 512
 #define MAX_VOLS CONFIG_EXT4_MOUNTPOINTS_COUNT
@@ -39,6 +42,12 @@ struct edsext4_vol {
 	edsext4_read_fn rd;
 	void *ctx;
 	int slot;
+	/* journal replay overlay (empty for a clean volume) */
+	edsj_geom jg;
+	edsj_map jmap;
+	uint64_t *jblocks;
+	uint8_t *jtmp;
+	edsext4_journal_info ji;
 	char dev_name[MP_LEN];
 	char mp[MP_LEN];
 };
@@ -61,7 +70,37 @@ static int bd_bread(struct ext4_blockdev *bdev, void *buf, uint64_t blk_id, uint
 	edsext4_vol *v = (edsext4_vol *)bdev->bdif->p_user;
 	if (blk_id >= bdev->bdif->ph_bcnt || blk_cnt > bdev->bdif->ph_bcnt - blk_id)
 		return EIO;
-	return v->rd(v->ctx, blk_id * PH_BSIZE, buf, (size_t)blk_cnt * PH_BSIZE);
+	uint64_t off = blk_id * PH_BSIZE;
+	size_t len = (size_t)blk_cnt * PH_BSIZE;
+	if (!v->jmap.n)
+		return v->rd(v->ctx, off, buf, len);
+	/* Overlay: blocks in the replay map come from the journal, runs of others straight from disk. */
+	uint8_t *out = buf;
+	uint32_t B = v->jmap.block_size;
+	while (len) {
+		uint64_t fb = off / B;
+		size_t in = (size_t)(off % B), chunk = B - in < len ? B - in : len;
+		int r;
+		if (edsj_find(&v->jmap, fb)) {
+			r = edsj_read_block(&v->jg, &v->jmap, fb, v->jtmp);
+			if (r < 0)
+				return -r;
+			memcpy(out, v->jtmp + in, chunk);
+		} else {
+			uint64_t nfb = fb + 1;
+			while (chunk < len && !edsj_find(&v->jmap, nfb)) {
+				chunk += B < len - chunk ? B : len - chunk;
+				nfb++;
+			}
+			r = v->rd(v->ctx, off, out, chunk);
+			if (r)
+				return r;
+		}
+		off += chunk;
+		out += chunk;
+		len -= chunk;
+	}
+	return EOK;
 }
 
 static int bd_bwrite(struct ext4_blockdev *bdev, const void *buf, uint64_t blk_id, uint32_t blk_cnt)
@@ -200,7 +239,90 @@ static int resolved_full_path(const edsext4_vol *v, const char *rel, char *full,
 
 /* ---- public API ---- */
 
+static struct ext4_fs *vol_fs(const edsext4_vol *v);
+
+#define MAX_JOURNAL_BLOCKS (1u << 22)
+
+/* Caller holds g_lock, volume mounted (without overlay). Loads the replay map if the volume
+ * needs recovery. Returns EOK when there is nothing to do. */
+static int load_journal(edsext4_vol *v)
+{
+	struct ext4_fs *fs = vol_fs(v);
+	if (!fs)
+		return EIO;
+	struct ext4_sblock *sb = &fs->sb;
+	uint32_t inc = ext4_get32(sb, features_incompatible);
+	if (!(inc & EXT4_FINCOM_RECOVER))
+		return EOK;
+	v->ji.needed_recovery = 1;
+	if (!ext4_sb_feature_com(sb, EXT4_FCOM_HAS_JOURNAL))
+		return EOK; /* stray flag without a journal: nothing to replay (as Linux) */
+	if (inc & EXT4_FINCOM_JOURNAL_DEV)
+		return ENOTSUP;
+	uint32_t inum = ext4_get32(sb, journal_inode_number);
+	if (inum == 0)
+		return ENOTSUP; /* external journal */
+	uint32_t bs = ext4_sb_get_block_size(sb);
+	struct ext4_inode_ref ref;
+	int r = ext4_fs_get_inode_ref(fs, inum, &ref);
+	if (r != EOK)
+		return r;
+	uint64_t n = ext4_inode_get_size(sb, ref.inode) / bs;
+	if (n < 2 || n > MAX_JOURNAL_BLOCKS) {
+		ext4_fs_put_inode_ref(&ref);
+		return n < 2 ? EUCLEAN : ENOTSUP;
+	}
+	v->jblocks = malloc((size_t)n * sizeof(uint64_t));
+	if (!v->jblocks) {
+		ext4_fs_put_inode_ref(&ref);
+		return ENOMEM;
+	}
+	for (uint64_t i = 0; i < n && r == EOK; i++) {
+		ext4_fsblk_t fb = 0;
+		r = ext4_fs_get_inode_dblk_idx(&ref, (ext4_lblk_t)i, &fb, false);
+		v->jblocks[i] = fb;
+	}
+	ext4_fs_put_inode_ref(&ref);
+	if (r != EOK)
+		return r;
+	v->jg.rd = v->rd;
+	v->jg.ctx = v->ctx;
+	v->jg.block_size = bs;
+	v->jg.fs_blocks = ext4_sb_get_blocks_cnt(sb);
+	if (v->jg.fs_blocks > v->iface.ph_bcnt * PH_BSIZE / bs)
+		return EUCLEAN; /* file system larger than the device */
+	v->jg.jblocks = v->jblocks;
+	v->jg.njblocks = (uint32_t)n;
+	r = edsj_load(&v->jg, &v->jmap);
+	if (r != EOK)
+		return r;
+	v->ji.replayed = 1;
+	v->ji.transactions = v->jmap.transactions;
+	v->ji.blocks = v->jmap.n;
+	v->ji.revoked = v->jmap.revoked;
+	if (v->jmap.n) {
+		v->jtmp = malloc(bs);
+		if (!v->jtmp)
+			return ENOMEM;
+	}
+	return EOK;
+}
+
+static void free_journal(edsext4_vol *v)
+{
+	edsj_free(&v->jmap);
+	free(v->jblocks);
+	free(v->jtmp);
+	v->jblocks = NULL;
+	v->jtmp = NULL;
+}
+
 edsext4_vol *edsext4_mount(edsext4_read_fn rd, void *ctx, uint64_t size_bytes, int *err)
+{
+	return edsext4_mount2(rd, ctx, size_bytes, 0, err);
+}
+
+edsext4_vol *edsext4_mount2(edsext4_read_fn rd, void *ctx, uint64_t size_bytes, int flags, int *err)
 {
 	*err = EOK;
 	if (size_bytes < 2048) {
@@ -246,14 +368,28 @@ edsext4_vol *edsext4_mount(edsext4_read_fn rd, void *ctx, uint64_t size_bytes, i
 	int r = ext4_device_register(&v->bd, v->dev_name);
 	if (r == EOK) {
 		r = ext4_mount(v->dev_name, v->mp, true);
-		if (r != EOK)
+		int mounted = r == EOK;
+		if (r == EOK && !(flags & EDSEXT4_SKIP_JOURNAL)) {
+			r = load_journal(v);
+			if (r == EOK && v->jmap.n) {
+				/* Remount so that nothing read before the replay stays cached. */
+				ext4_umount(v->mp);
+				r = ext4_mount(v->dev_name, v->mp, true);
+				mounted = r == EOK;
+			}
+		}
+		if (r != EOK) {
+			if (mounted)
+				ext4_umount(v->mp);
 			ext4_device_unregister(v->dev_name);
+		}
 	}
 	if (r == EOK)
 		g_slots[slot] = v;
 	pthread_mutex_unlock(&g_lock);
 
 	if (r != EOK) {
+		free_journal(v);
 		free(v);
 		*err = r;
 		return NULL;
@@ -270,7 +406,45 @@ void edsext4_umount(edsext4_vol *v)
 	ext4_device_unregister(v->dev_name);
 	g_slots[v->slot] = NULL;
 	pthread_mutex_unlock(&g_lock);
+	free_journal(v);
 	free(v);
+}
+
+void edsext4_get_journal_info(edsext4_vol *v, edsext4_journal_info *ji)
+{
+	*ji = v->ji;
+}
+
+int64_t edsext4_readlink(edsext4_vol *v, const char *path, char *buf, size_t len)
+{
+	char res[PATH_MAX_LEN], full[PATH_MAX_LEN];
+	pthread_mutex_lock(&g_lock);
+	int r = resolve_path(v, path, 0, res, sizeof(res));
+	if (r == EOK)
+		r = build_path(v, res, full, sizeof(full));
+	struct ext4_sblock *sb = NULL;
+	struct ext4_inode inode;
+	uint32_t ino = 0;
+	uint64_t lsz = 0;
+	if (r == EOK)
+		r = ext4_get_sblock(v->mp, &sb);
+	if (r == EOK)
+		r = ext4_raw_inode_fill(full, &ino, &inode);
+	if (r == EOK && (ext4_inode_get_mode(sb, &inode) & 0xF000) != EXT4_INODE_MODE_SOFTLINK)
+		r = EINVAL;
+	if (r == EOK) {
+		lsz = ext4_inode_get_size(sb, &inode);
+		if (lsz >= PATH_MAX_LEN)
+			r = ENAMETOOLONG;
+	}
+	size_t n = 0;
+	if (r == EOK && lsz)
+		r = ext4_readlink(full, res, (size_t)lsz, &n);
+	pthread_mutex_unlock(&g_lock);
+	if (r != EOK)
+		return -(int64_t)r;
+	memcpy(buf, res, n < len ? n : len);
+	return (int64_t)n;
 }
 
 static int stat_locked(edsext4_vol *v, const char *path, edsext4_stat *st)
@@ -316,6 +490,11 @@ static struct ext4_fs *vol_fs(const edsext4_vol *v)
 typedef struct { char *name; uint32_t ino; } dent;
 
 int edsext4_list(edsext4_vol *v, const char *path, edsext4_dirent_cb cb, void *ctx)
+{
+	return edsext4_list2(v, path, 0, cb, ctx);
+}
+
+int edsext4_list2(edsext4_vol *v, const char *path, int flags, edsext4_dirent_cb cb, void *ctx)
 {
 	char p[PATH_MAX_LEN];
 	ext4_dir d;
@@ -374,9 +553,16 @@ int edsext4_list(edsext4_vol *v, const char *path, edsext4_dirent_cb cb, void *c
 				if (mode == EXT4_INODE_MODE_SOFTLINK) {
 					char lp[PATH_MAX_LEN];
 					int k = snprintf(lp, sizeof(lp), "%s/%s", path, ents[i].name);
-					if (k > 0 && (size_t)k < sizeof(lp) && stat_locked(v, lp, &st) == EOK && st.type != EDSEXT4_T_OTHER) {
+					edsext4_stat own = st;
+					int sr = k > 0 && (size_t)k < sizeof(lp) ? stat_locked(v, lp, &st) : ENAMETOOLONG;
+					if (sr == EOK && st.type != EDSEXT4_T_OTHER) {
 						st.type |= EDSEXT4_F_SYMLINK;
 						r = cb(ctx, ents[i].name, strlen(ents[i].name), &st);
+					} else if (sr == EIO) {
+						r = EIO; /* the device failed, the link is not "broken" */
+					} else if (flags & EDSEXT4_LIST_BROKEN_LINKS) {
+						own.type = EDSEXT4_T_OTHER | EDSEXT4_F_SYMLINK;
+						r = cb(ctx, ents[i].name, strlen(ents[i].name), &own);
 					}
 				} else if (st.type != EDSEXT4_T_OTHER)
 					r = cb(ctx, ents[i].name, strlen(ents[i].name), &st);
