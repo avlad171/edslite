@@ -121,16 +121,30 @@ Prerequisites, in order:
    as dm-crypt on all test images. Still to do: `Luks2Volume.write` with the bounds checks.
 4. **lwext4 read-write with journaling.** Check how complete lwext4's write and journal support is
    for metadata_csum / 64bit file systems before relying on it, and test every write against
-   `e2fsck -fn`. First re-vendor lwext4: upstream became active again in September 2026, with 81
-   commits after our copy (eaea5a5), many of them write-path and journal fixes (extent splits,
-   htree checksums, truncation, ENOSPC, journal checksums written big endian, transaction IDs
-   across sessions, validation at mount). Our patches 2 and 3 have upstream equivalents (#103,
-   #156). Also check the fuzzer-found fixes in the jncronin / Aladdin-R-D forks (out-of-bounds
-   read in `ext4_ext_binsearch_idx`, out-of-bounds write in `ext4_bmap_bit_set`, double free in
-   `ext4_bcache_drop_buf`, NULL dereferences) and osvunikernel's htree checksum fix, which upstream
-   may not have. lwext4's own `jbd_recover` is not used: it writes during recovery, doesn't check
-   revoke counts against the block size, ignores per-block checksums, and writes back a stale
-   in-memory superblock.
+   `e2fsck -fn`. lwext4 is now upstream b2d8fe0 (2026-11-21; 81 fixes since our old copy, see
+   `native/lwext4/VENDORED.txt`). lwext4's own `jbd_recover` is not used: it writes during
+   recovery, doesn't check revoke counts against the block size, ignores per-block checksums,
+   and writes back a stale in-memory superblock.
+   Forks checked against it (all 167; 40 have commits upstream lacks):
+   - **antimatter-studios** (`main`) is where upstream's recent fixes come from (merged PR by
+     PR). About 50 changes are not upstream yet; relevant here: orphan inodes released on
+     read-write mount (0c59389), journal hardening (revoke count bound 08dbaa6, superblock that
+     doesn't fit ed5646d, block 0 with 1K blocks 38f41f3, failed commits / aborts 65ab1f8,
+     f4eab5a, 6921d20, I/O errors a33515f, 8d2aa14, ed4f1dc), htree checksum with
+     count > limit (a92bae2), group descriptor locations (386a23d, 2226a11), damaged sizes in
+     truncate / append (5df1b2f, 4bb2da6), its own metadata_csum_seed (33ea71a), inline_data
+     and large_dir. Take these from there (upstream is merging them), not from other forks.
+   - **Still open in upstream** (out-of-bounds on crafted volumes): `ext4_dir_dx_csum_verify`
+     doesn't check count against limit, so it checksums up to ~512 KiB past the block (read
+     path!); `ext4_fs_init_block_bitmap` trusts bitmap / inode table locations (writes);
+     extent path use-after-free / NULL after a failed `ext4_find_extent` (Aladdin-R-D b32c549).
+     Fixed in antimatter (a92bae2, 386a23d, 2226a11) and Aladdin-R-D (2760ed2, b32c549).
+   - Already covered by upstream: Aladdin-R-D / jncronin 1181cc7 (extent header bounds),
+     1a58d22 and 2f5714d (geometry checks at mount), the superblock part of b32c549. Not worth
+     taking: ae525c3 (a double-free workaround its author calls unsafe), 1d32b2f / 30aa26c /
+     eb2cb0b (NULL checks on unreachable paths), osvunikernel c6fed65 (covered by upstream
+     #123). extremscorner (`dkp-mods`, devkitPro) has write-path fixes too (sparse writes
+     without extents, O_EXCL, cache flush to the device): compare when doing writes.
 5. **Unplug safety:** flush and unmount on close; warn before writing if the drive can't be held
    open reliably; a "safely remove" action. Losing power or pulling the drive mid-write must
    leave a volume that `e2fsck` can repair (that's what the journal is for).
