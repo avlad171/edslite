@@ -139,6 +139,11 @@ Prerequisites, in order:
      path!); `ext4_fs_init_block_bitmap` trusts bitmap / inode table locations (writes);
      extent path use-after-free / NULL after a failed `ext4_find_extent` (Aladdin-R-D b32c549).
      Fixed in antimatter (a92bae2, 386a23d, 2226a11) and Aladdin-R-D (2760ed2, b32c549).
+   - **Decision (2026-11-23): wait about a month (until ~2026-12-23)** for upstream to review and
+     merge antimatter's remaining changes, then update lwext4 again and cherry-pick from
+     antimatter only what is still missing (first the three out-of-bounds fixes above, since
+     the directory-index one affects the read-only app today). Start the lwext4 write work
+     after that update, not before.
    - Already covered by upstream: Aladdin-R-D / jncronin 1181cc7 (extent header bounds),
      1a58d22 and 2f5714d (geometry checks at mount), the superblock part of b32c549. Not worth
      taking: ae525c3 (a double-free workaround its author calls unsafe), 1d32b2f / 30aa26c /
