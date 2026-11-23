@@ -24,8 +24,9 @@ Only `aes-xts-plain64` works for LUKS2 (`Luks2Volume.isSupportedCipher`).
 - `aes-cbc-essiv:sha256`: the default of older cryptsetup, so it matters for LUKS1.
 - `aes-xts-plain`: a 32-bit IV that wraps after 2 TiB. Old volumes only, but cheap to add.
 - `aes-cbc-plain64` and `aes-xts-essiv:sha256`: rare.
-- 4096-byte encryption sectors (`--sector-size 4096`): parsed already, but needs a test on a real
-  volume.
+- 4096-byte encryption sectors (`--sector-size 4096`): done and tested against cryptsetup 2.8
+  (`misc/rw-test`). The IV counts 512-byte units even with 4096-byte sectors (cryptsetup doesn't
+  use `iv_large_sectors` for LUKS2); the earlier code assumed sector-size units and read garbage.
 - Validate each mode against `cryptsetup` output (format an image, write known data, compare the
   decrypted sectors).
 
@@ -95,17 +96,41 @@ The biggest item, and the riskiest: bugs here corrupt the user's data. Everythin
 in three separate places: SCSI commands (only reads can be sent), LUKS2 (no encryption path), and
 ext4 (lwext4 mounted read-only, with a block-device write callback that always fails).
 
+Test images: `misc/rw-test/make-images.sh` builds LUKS2 (512/4096-byte sectors, LVM) and
+uncleanly unmounted ext3/ext4 images in a throwaway Alpine VM (`misc/vm/run-vm.py`, qemu);
+`misc/rw-test/run.sh` runs the checks below against them.
+
 Prerequisites, in order:
 
-1. **ext4 journal replay** (read-only first). An uncleanly unmounted volume currently shows its
-   last checkpointed state; writing without replaying the journal first would corrupt it.
+1. **ext4 journal replay** (read-only first). *Done for read-only:* `native/ext4/edsext4_journal.c`
+   replays committed transactions into an in-memory overlay below lwext4 (the device is not
+   written); revoke records, escaped blocks, wrap-around, 32/64-bit tags, checksums v1/v2/v3.
+   Matches Linux's contents before the crash and e2fsck's replay on all test images, survives I/O
+   errors at every read, and differential fuzzing against e2fsck (corrupted journals). Refused:
+   fast commits, external journals, unknown features, replay targets outside the file system or
+   inside the journal. `edsj_apply` / `edsj_mark_empty` (replay to disk for read-write mounts)
+   exist but aren't used or tested yet. Still to do: orphan inodes (refuse read-write while the
+   orphan list / orphan file is in use, or process it), the Java side (report "journal replayed"
+   / offer opening without it when it is refused), and re-running the journal fuzzer on Linux
+   with LeakSanitizer (`ASAN_OPTIONS=detect_leaks=1`; not supported on macOS).
 2. **USB write path:** `WRITE(10/16)` and `SYNCHRONIZE CACHE` in `UsbMassStorage`, behind an
    explicit write mode, with the read-only allowlist staying the default.
 3. **LUKS2 encryption path** in native code (XTS encrypt). Writes must stay inside the data
-   segment; the header and key slot areas must stay untouchable.
+   segment; the header and key slot areas must stay untouchable. *Native part done:*
+   `luks_xts_encrypt` (`native/luks/edsluks_xts.c`, JNI `xtsEncrypt`) gives the same ciphertext
+   as dm-crypt on all test images. Still to do: `Luks2Volume.write` with the bounds checks.
 4. **lwext4 read-write with journaling.** Check how complete lwext4's write and journal support is
    for metadata_csum / 64bit file systems before relying on it, and test every write against
-   `e2fsck -fn`.
+   `e2fsck -fn`. First re-vendor lwext4: upstream became active again in September 2026, with 81
+   commits after our copy (eaea5a5), many of them write-path and journal fixes (extent splits,
+   htree checksums, truncation, ENOSPC, journal checksums written big endian, transaction IDs
+   across sessions, validation at mount). Our patches 2 and 3 have upstream equivalents (#103,
+   #156). Also check the fuzzer-found fixes in the jncronin / Aladdin-R-D forks (out-of-bounds
+   read in `ext4_ext_binsearch_idx`, out-of-bounds write in `ext4_bmap_bit_set`, double free in
+   `ext4_bcache_drop_buf`, NULL dereferences) and osvunikernel's htree checksum fix, which upstream
+   may not have. lwext4's own `jbd_recover` is not used: it writes during recovery, doesn't check
+   revoke counts against the block size, ignores per-block checksums, and writes back a stale
+   in-memory superblock.
 5. **Unplug safety:** flush and unmount on close; warn before writing if the drive can't be held
    open reliably; a "safely remove" action. Losing power or pulling the drive mid-write must
    leave a volume that `e2fsck` can repair (that's what the journal is for).
