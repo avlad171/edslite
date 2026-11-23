@@ -300,7 +300,7 @@ static void jbd_commit_csum_set(struct jbd_fs *jbd_fs,
 
 	header->chksum_type = 0;
 	header->chksum_size = 0;
-	header->chksum[0] = jbd_commit_csum(jbd_fs, header);
+	header->chksum[0] = to_be32(jbd_commit_csum(jbd_fs, header));
 }
 
 #if CONFIG_META_CSUM_ENABLE
@@ -333,7 +333,9 @@ static uint32_t jbd_block_csum(struct jbd_fs *jbd_fs, const void *buf,
 		/* First calculate crc32c checksum against fs uuid */
 		checksum = ext4_crc32c(EXT4_CRC32_INIT, jbd_fs->sb.uuid,
 				       sizeof(jbd_fs->sb.uuid));
-		/* Then calculate crc32c checksum against sequence no. */
+		/* Then calculate crc32c checksum against sequence no.,
+		 * big endian as on disk */
+		sequence = to_be32(sequence);
 		checksum = ext4_crc32c(checksum, &sequence,
 				sizeof(uint32_t));
 		/* Calculate crc32c checksum against tho whole block */
@@ -361,7 +363,7 @@ static void jbd_block_tag_csum_set(struct jbd_fs *jbd_fs, void *__tag,
 
 	if (ver == 2) {
 		struct jbd_block_tag *tag = __tag;
-		tag->checksum = (uint16_t)to_be32(checksum);
+		tag->checksum = to_be16((uint16_t)checksum);
 	} else {
 		struct jbd_block_tag3 *tag = __tag;
 		tag->checksum = to_be32(checksum);
@@ -461,6 +463,25 @@ int jbd_get_fs(struct ext4_fs *fs,
 	if (rc != EOK)
 		return rc;
 
+	/*
+	 * The journal inode is never modified while the journal is in use,
+	 * so keep a private copy of it for block mapping instead of pinning
+	 * its inode table block in the block cache for the whole session.
+	 * A pinned buffer is never written back, which would keep every
+	 * transaction touching an inode in that block (the root directory,
+	 * the first regular files...) on the checkpoint queue until the
+	 * journal wraps around.
+	 */
+	memcpy(&jbd_fs->inode, jbd_fs->inode_ref.inode,
+	       sizeof(struct ext4_inode));
+	rc = ext4_fs_put_inode_ref(&jbd_fs->inode_ref);
+	if (rc != EOK) {
+		memset(jbd_fs, 0, sizeof(struct jbd_fs));
+		return rc;
+	}
+	memset(&jbd_fs->inode_ref.block, 0, sizeof(struct ext4_block));
+	jbd_fs->inode_ref.inode = &jbd_fs->inode;
+
 	rc = jbd_sb_read(jbd_fs, &jbd_fs->sb);
 	if (rc != EOK)
 		goto Error;
@@ -475,7 +496,6 @@ int jbd_get_fs(struct ext4_fs *fs,
 
 	return rc;
 Error:
-	ext4_fs_put_inode_ref(&jbd_fs->inode_ref);
 	memset(jbd_fs, 0, sizeof(struct jbd_fs));
 
 	return rc;
@@ -486,11 +506,7 @@ Error:
  * @return standard error code*/
 int jbd_put_fs(struct jbd_fs *jbd_fs)
 {
-	int rc = EOK;
-	rc = jbd_write_sb(jbd_fs);
-
-	ext4_fs_put_inode_ref(&jbd_fs->inode_ref);
-	return rc;
+	return jbd_write_sb(jbd_fs);
 }
 
 /**@brief  Data block lookup helper.
@@ -1239,7 +1255,11 @@ int jbd_recover(struct jbd_fs *jbd_fs)
 			ext4_get32(&jbd_fs->inode_ref.fs->sb,
 				   features_incompatible);
 		jbd_set32(&jbd_fs->sb, start, 0);
-		jbd_set32(&jbd_fs->sb, sequence, info.last_trans_id);
+		/* The next journal session has to use transaction IDs
+		 * beyond anything that may still be found in the log,
+		 * including a transaction whose commit block never made
+		 * it to disk. */
+		jbd_set32(&jbd_fs->sb, sequence, info.last_trans_id + 1);
 		features_incompatible &= ~EXT4_FINCOM_RECOVER;
 		ext4_set32(&jbd_fs->inode_ref.fs->sb,
 			   features_incompatible,
@@ -1442,8 +1462,16 @@ int jbd_journal_stop(struct jbd_journal *journal)
 	if (r != EOK)
 		return r;
 
+	/*
+	 * The log is empty now, but its blocks still hold the transactions
+	 * of this session. The next session writes the log from its first
+	 * block again, so its transaction IDs must be greater than the ones
+	 * used here: otherwise replaying the log after a crash may walk from
+	 * the new transactions into stale ones that happen to carry the next
+	 * expected ID. Record the next unused transaction ID, like jbd2 does.
+	 */
 	journal->start = 0;
-	journal->trans_id = 0;
+	journal->trans_id = journal->alloc_trans_id;
 	jbd_journal_write_sb(journal);
 	return jbd_write_sb(journal->jbd_fs);
 }

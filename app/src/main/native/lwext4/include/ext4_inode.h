@@ -127,6 +127,18 @@ uint32_t ext4_inode_get_modif_time(struct ext4_inode *inode);
  */
 void ext4_inode_set_modif_time(struct ext4_inode *inode, uint32_t time);
 
+/**@brief Get file creation time (crtime).
+ * @param inode I-node
+ * @return Creation time (POSIX), or 0 if not available
+ */
+uint32_t ext4_inode_get_crtime(struct ext4_inode *inode);
+
+/**@brief Set file creation time (crtime).
+ * @param inode I-node
+ * @param time  Creation time (POSIX)
+ */
+void ext4_inode_set_crtime(struct ext4_inode *inode, uint32_t time);
+
 /**@brief Get time, when i-node was deleted.
  * @param inode I-node
  * @return Time of the delete action (POSIX)
@@ -335,6 +347,14 @@ ext4_inode_set_csum(struct ext4_sblock *sb, struct ext4_inode *inode,
  * @return Result of the check operation
  */
 bool ext4_inode_can_truncate(struct ext4_sblock *sb, struct ext4_inode *inode);
+
+/**@brief Check if i-node is a fast symlink (target stored in i_block).
+ * @param sb    Superblock
+ * @param inode I-node to check
+ * @return true if i-node is a symlink whose target is stored inline
+ */
+bool ext4_inode_is_fast_symlink(struct ext4_sblock *sb,
+				struct ext4_inode *inode);
 
 /**@brief Get extent header from the root of the extent tree.
  * @param inode I-node to get extent header from

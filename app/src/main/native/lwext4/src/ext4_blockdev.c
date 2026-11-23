@@ -117,13 +117,15 @@ int ext4_block_bind_bcache(struct ext4_blockdev *bdev, struct ext4_bcache *bc)
 	return EOK;
 }
 
-void ext4_block_set_lb_size(struct ext4_blockdev *bdev, uint32_t lb_bsize)
+int ext4_block_set_lb_size(struct ext4_blockdev *bdev, uint32_t lb_bsize)
 {
 	/*Logical block size has to be multiply of physical */
-	ext4_assert(!(lb_bsize % bdev->bdif->ph_bsize));
+	if (!lb_bsize || (lb_bsize % bdev->bdif->ph_bsize))
+		return EINVAL;
 
 	bdev->lg_bsize = lb_bsize;
 	bdev->lg_bcnt = bdev->part_size / lb_bsize;
+	return EOK;
 }
 
 int ext4_block_fini(struct ext4_blockdev *bdev)
@@ -218,27 +220,36 @@ int ext4_block_get_noread(struct ext4_blockdev *bdev, struct ext4_block *b,
 
 	ext4_assert(bdev && b);
 
-	if (!bdev->bdif->ph_refctr)
-		return EIO;
+	if (!bdev->bdif->ph_refctr) {
+		r = EIO;
+		goto Fail;
+	}
 
-	if (!(lba < bdev->lg_bcnt))
-		return ENXIO;
+	if (!(lba < bdev->lg_bcnt)) {
+		r = ENXIO;
+		goto Fail;
+	}
 
 	b->lb_id = lba;
 
 	/*If cache is full we have to (flush and) drop it anyway :(*/
 	r = ext4_block_cache_shake(bdev);
 	if (r != EOK)
-		return r;
+		goto Fail;
 
 	r = ext4_bcache_alloc(bdev->bc, b, &is_new);
 	if (r != EOK)
-		return r;
+		goto Fail;
 
 	if (!b->data)
 		return ENOMEM;
 
 	return EOK;
+
+Fail:
+	/* No buffer is held: callers must not release this block. */
+	b->lb_id = 0;
+	return r;
 }
 
 int ext4_block_get(struct ext4_blockdev *bdev, struct ext4_block *b,

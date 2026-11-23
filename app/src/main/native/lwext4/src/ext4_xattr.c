@@ -179,7 +179,7 @@ static uint32_t ext4_xattr_block_checksum(struct ext4_inode_ref *inode_ref,
 					  struct ext4_xattr_header *header)
 {
 	uint32_t checksum = 0;
-	uint64_t le64_blocknr = blocknr;
+	uint64_t le64_blocknr = to_le64(blocknr);
 	struct ext4_sblock *sb = &inode_ref->fs->sb;
 
 	if (ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM)) {
@@ -215,7 +215,7 @@ static void ext4_xattr_set_block_checksum(struct ext4_inode_ref *inode_ref,
 		return;
 
 	header->h_checksum =
-	    ext4_xattr_block_checksum(inode_ref, blocknr, header);
+	    to_le32(ext4_xattr_block_checksum(inode_ref, blocknr, header));
 }
 
 struct xattr_prefix {
@@ -335,7 +335,7 @@ static int ext4_xattr_set_entry(struct ext4_xattr_info *i,
 	/* Calculate free space in the block. */
 	free = min_offs - ((char *)last - (char *)s->base) - sizeof(uint32_t);
 	if (!s->not_found)
-		free += EXT4_XATTR_SIZE(s->here->e_value_size) +
+		free += EXT4_XATTR_SIZE(to_le32(s->here->e_value_size)) +
 			EXT4_XATTR_LEN(s->here->e_name_len);
 
 	if (i->value) {
@@ -381,8 +381,11 @@ static int ext4_xattr_set_entry(struct ext4_xattr_info *i,
 		     last = EXT4_XATTR_NEXT(last)) {
 			size_t offs = to_le16(last->e_value_offs);
 
-			/* For zero-value-length entry, offs will be zero. */
-			if (offs < value_offs)
+			/*
+			 * Entries without a value have offset zero, which
+			 * must stay zero.
+			 */
+			if (to_le32(last->e_value_size) && offs < value_offs)
 				last->e_value_offs = to_le16(offs + value_size);
 		}
 	}
@@ -836,6 +839,31 @@ static void ext4_xattr_try_free_block(struct ext4_inode_ref *inode_ref)
 	}
 }
 
+/*
+ * Alignment of struct ext4_xattr_list_entry: the entry follows a char, so
+ * it starts at its alignment, and the structure is that plus the entry.
+ * (sizeof rather than offsetof: the offsetof fallback of ext4_misc.h
+ * dereferences a null pointer, which is undefined.)
+ */
+struct ext4_xattr_list_entry_align {
+	char c;
+	struct ext4_xattr_list_entry entry;
+};
+
+/**
+ * @brief Space one entry of the list built by ext4_xattr_list() takes:
+ *        the entry, the name and its terminating NUL, rounded up so that
+ *        the next entry is suitably aligned.
+ */
+static size_t ext4_xattr_list_entry_size(size_t name_len)
+{
+	const size_t align = sizeof(struct ext4_xattr_list_entry_align) -
+			     sizeof(struct ext4_xattr_list_entry);
+	size_t size = sizeof(struct ext4_xattr_list_entry) + name_len + 1;
+
+	return (size + align - 1) / align * align;
+}
+
 /**
  * @brief Put a list of EA entries into a caller-provided buffer
  * 	  In order to make sure that @list buffer can fit in the data,
@@ -896,16 +924,12 @@ int ext4_xattr_list(struct ext4_inode_ref *inode_ref,
 
 				list_prev = list;
 				list = (struct ext4_xattr_list_entry
-					    *)(list->name + name_len + 1);
+					    *)((char *)list +
+					       ext4_xattr_list_entry_size(
+						   name_len));
 			}
 
-			/*
-			 * Size calculation by pointer arithmetics.
-			 */
-			buf_len +=
-			    (char *)((struct ext4_xattr_list_entry *)0 + 1) +
-			    name_len + 1 -
-			    (char *)(struct ext4_xattr_list_entry *)0;
+			buf_len += ext4_xattr_list_entry_size(name_len);
 		}
 	}
 
@@ -956,16 +980,12 @@ int ext4_xattr_list(struct ext4_inode_ref *inode_ref,
 
 				list_prev = list;
 				list = (struct ext4_xattr_list_entry
-					    *)(list->name + name_len + 1);
+					    *)((char *)list +
+					       ext4_xattr_list_entry_size(
+						   name_len));
 			}
 
-			/*
-			 * Size calculation by pointer arithmetics.
-			 */
-			buf_len +=
-			    (char *)((struct ext4_xattr_list_entry *)0 + 1) +
-			    name_len + 1 -
-			    (char *)(struct ext4_xattr_list_entry *)0;
+			buf_len += ext4_xattr_list_entry_size(name_len);
 		}
 	}
 	if (list_prev)
@@ -1022,7 +1042,7 @@ int ext4_xattr_get(struct ext4_inode_ref *inode_ref, uint8_t name_index,
 
 	if (!ibody_finder.s.not_found) {
 		value_len = to_le32(ibody_finder.s.here->e_value_size);
-		value_offs = to_le32(ibody_finder.s.here->e_value_offs);
+		value_offs = to_le16(ibody_finder.s.here->e_value_offs);
 		if (buf_len && buf) {
 			void *data_loc =
 			    (char *)ibody_finder.s.base + value_offs;
@@ -1058,7 +1078,7 @@ int ext4_xattr_get(struct ext4_inode_ref *inode_ref, uint8_t name_index,
 		}
 
 		value_len = to_le32(block_finder.s.here->e_value_size);
-		value_offs = to_le32(block_finder.s.here->e_value_offs);
+		value_offs = to_le16(block_finder.s.here->e_value_offs);
 		if (buf_len && buf) {
 			void *data_loc =
 			    (char *)block_finder.s.base + value_offs;
@@ -1260,8 +1280,14 @@ int ext4_xattr_remove(struct ext4_inode_ref *inode_ref, uint8_t name_index,
 		}
 
 	} else {
+		/* Return ENODATA if entry is not found */
+		if (ibody_finder.s.not_found) {
+			ret = ENODATA;
+			goto out;
+		}
+
 		/* Now remove the entry */
-		ext4_xattr_set_entry(&i, &block_finder.s, false);
+		ext4_xattr_set_entry(&i, &ibody_finder.s, false);
 		inode_ref->dirty = true;
 	}
 out:

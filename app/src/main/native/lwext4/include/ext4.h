@@ -234,7 +234,10 @@ int ext4_get_sblock(const char *mount_point, struct ext4_sblock **sb);
  *          ext4_cache_write_back(..., 1);
  *          ext4_fopen(...);
  *          ext4_fwrite(...);
- *                           < --- data is NOT flushed to physical drive
+ *                           < --- metadata (inodes, bitmaps, directories)
+ *                                 is NOT flushed to physical drive; the
+ *                                 file data written by ext4_fwrite is not
+ *                                 cached and is always written directly
  *          ext4_cache_write_back(..., 0);
  *                           < --- when write back mode is disabled all
  *                                 cache data will be flushed
@@ -272,9 +275,9 @@ int ext4_cache_flush(const char *path);
 
 /**@brief   Remove file by path.
  *
- * @param   path Path to file.
+ * @param   path Path to file. Directories are removed with ext4_dir_rm.
  *
- * @return  Standard error code. */
+ * @return  Standard error code (EISDIR if @p path is a directory). */
 int ext4_fremove(const char *path);
 
 /**@brief   Create a hardlink for a file.
@@ -493,6 +496,22 @@ int ext4_mtime_get(const char *path, uint32_t *mtime);
  *
  * @return  standard error code*/
 int ext4_ctime_get(const char *path, uint32_t *ctime);
+
+/**@brief Set file/directory/link creation time (crtime).
+ *
+ * @param path   Path to file/dir/link.
+ * @param crtime Creation timestamp.
+ *
+ * @return  Standard error code.*/
+int ext4_crtime_set(const char *path, uint32_t crtime);
+
+/**@brief Get file/directory/link creation time (crtime).
+ *
+ * @param path   Path to file/dir/link.
+ * @param crtime Creation timestamp.
+ *
+ * @return  Standard error code.*/
+int ext4_crtime_get(const char *path, uint32_t *crtime);
 
 /**@brief Create symbolic link.
  *

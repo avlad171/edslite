@@ -1,10 +1,10 @@
-1. metadata_csum_seed (INCOMPAT 0x2000): named s_prj_quota_inum/s_checksum_seed in
-   struct ext4_sblock (ext4_types.h), added ext4_sb_csum_seed() (ext4_super.h), used it for
-   all metadata checksum seeds, and added EXT4_FINCOM_CSUM_SEED to EXT4_SUPPORTED_FINCOM.
-2. ext4_fread (src/ext4.c): the aligned multi-block loop read holes (fblock==0) as
-   physical block 0, returning metadata instead of zeros for sparse files (data leak /
-   corruption). Rewritten to read contiguous runs and zero-fill holes. Same fix for the trailing partial block.
-3. ext4_generic_open2 (src/ext4.c): on an I/O error while walking a path, the error exit
-   released the current inode reference a second time after a failed put/get, tripping the
-   assertion in ext4_bcache_free (crash when a USB drive is unplugged mid-lookup). Fixed by
-   tracking whether the reference is held. Covered by misc/ext4-test I/O error injection.
+1. metadata_csum_seed (INCOMPAT 0x2000, the default of e2fsprogs 1.47): named
+   s_prj_quota_inum/s_checksum_seed in struct ext4_sblock (ext4_types.h), added
+   ext4_sb_csum_seed() (ext4_super.h), used it for all metadata checksum seeds, and added
+   EXT4_FINCOM_CSUM_SEED to EXT4_SUPPORTED_FINCOM. Not upstream yet (the antimatter-studios
+   fork has its own version, 33ea71a).
+
+Dropped when updating to b2d8fe0 (fixed upstream):
+2. ext4_fread read holes as physical block 0 (upstream #103, 440afdc).
+3. ext4_generic_open2 released the inode reference twice on I/O errors (upstream #156, 1ed85b4).
+Both are still covered by misc/ext4-test (sparse files, I/O error injection).
