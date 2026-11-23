@@ -10,7 +10,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Read-only LVM2 support for a single physical volume (the common
+ * LVM2 support for a single physical volume (metadata is only read; LV data can be written) (the common
  * "LUKS -> LVM -> ext4" Linux install layout). Pure Java, no Android deps.
  *
  * Verifies the label CRC, the metadata-area header CRC and the metadata text
@@ -20,7 +20,8 @@ import java.util.Map;
  */
 public final class Lvm2
 {
-    public static final class LogicalVolume implements Luks2Header.Source
+    /** A linear LV. Writable if the PV is; writes go only to the LV's extents (metadata is never written). */
+    public static final class LogicalVolume implements Luks2Header.WritableSource
     {
         public final String name;
         public final long size;
@@ -51,6 +52,35 @@ public final class Lvm2
                 pv.readFully(s[2] + (off - s[0]), buf, bufOff, n);
                 off += n; bufOff += n; len -= n;
             }
+        }
+
+        @Override
+        public boolean isWritable()
+        {
+            return pv instanceof Luks2Header.WritableSource && ((Luks2Header.WritableSource) pv).isWritable();
+        }
+
+        @Override
+        public void writeFully(long off, byte[] buf, int bufOff, int len) throws IOException
+        {
+            if (!isWritable())
+                throw new IOException("logical volume " + name + " is read-only");
+            if (off < 0 || len < 0 || off + len > size)
+                throw new IOException("write outside logical volume " + name);
+            while (len > 0)
+            {
+                long[] s = find(off);
+                int n = (int) Math.min(len, s[0] + s[1] - off);
+                ((Luks2Header.WritableSource) pv).writeFully(s[2] + (off - s[0]), buf, bufOff, n);
+                off += n; bufOff += n; len -= n;
+            }
+        }
+
+        @Override
+        public void flush() throws IOException
+        {
+            if (isWritable())
+                ((Luks2Header.WritableSource) pv).flush();
         }
 
         private long[] find(long off) throws IOException

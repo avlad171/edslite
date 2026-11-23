@@ -114,11 +114,26 @@ Prerequisites, in order:
    / offer opening without it when it is refused), and re-running the journal fuzzer on Linux
    with LeakSanitizer (`ASAN_OPTIONS=detect_leaks=1`; not supported on macOS).
 2. **USB write path:** `WRITE(10/16)` and `SYNCHRONIZE CACHE` in `UsbMassStorage`, behind an
-   explicit write mode, with the read-only allowlist staying the default.
+   explicit write mode, with the read-only allowlist staying the default. *Done:*
+   `enableWrites(off, len)` checks the drive's write-protect bit (MODE SENSE) and confines writes to
+   a block-aligned window (meant to be the LUKS data segment of the partition); only then are the
+   write opcodes and a data-out phase accepted. Unaligned writes are read-modify-write; retried
+   after transport errors like reads; `flush()` / `close()` send SYNCHRONIZE CACHE (drives without
+   one are fine). Tested in `misc/usb-test` (fault injection: CBW failure, OUT stall / timeout, bad
+   tag, phase error, unit attention, unplug mid-write, write protection). On the Pixel 10 with the
+   SanDisk stick only MODE SENSE has been tried (nothing written to a real drive yet).
+   `PartitionTable.Partition` and `Lvm2.LogicalVolume` pass writes through with their own bounds.
 3. **LUKS2 encryption path** in native code (XTS encrypt). Writes must stay inside the data
    segment; the header and key slot areas must stay untouchable. *Native part done:*
    `luks_xts_encrypt` (`native/luks/edsluks_xts.c`, JNI `xtsEncrypt`) gives the same ciphertext
-   as dm-crypt on all test images. Still to do: `Luks2Volume.write` with the bounds checks.
+   as dm-crypt on all test images. *Done:* `Luks2Volume.enableWrites` / `write` / `flush`: writes
+   only to the data segment, partial sectors read-modify-write; refused for read-only devices,
+   header copies out of sync or a damaged primary, a segment overlapping the keyslot area.
+   `misc/rw-test` writes into cryptsetup images (512 / 4096-byte sectors, LUKS2 -> LVM2) and Linux
+   (cryptsetup, LVM in the VM) reads back exactly the model; header, keyslots and LVM metadata are
+   byte-identical afterwards. `SourceIO` writes through a writable source (for Ext4FS later).
+   Still to do: the UI / location side (a write mode for `UsbLuksLocation`, setting the USB window
+   to the LUKS data segment), and a first real-drive test on a scratch stick.
 4. **lwext4 read-write with journaling.** Check how complete lwext4's write and journal support is
    for metadata_csum / 64bit file systems before relying on it, and test every write against
    `e2fsck -fn`. lwext4 is now upstream b2d8fe0 (2026-11-21; 81 fixes since our old copy, see

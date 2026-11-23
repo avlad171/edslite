@@ -11,14 +11,18 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * An unlocked LUKS2 volume: read-only access to the decrypted data segment.
+ * An unlocked LUKS2 volume: access to the decrypted data segment.
  *
  * One-time work (KDF dispatch, AF merge, digest check) is Java; Argon2 and
- * the per-sector AES-XTS decryption are native (libedsluks).
+ * the per-sector AES-XTS encryption are native (libedsluks).
  *
- * Reads are bounds-checked against the segment; there is no write path.
+ * Reads and writes are bounds-checked against the data segment, so nothing here can reach the
+ * LUKS2 header or the keyslot areas. Writes are off until {@link #enableWrites()}, which also
+ * refuses volumes whose header isn't in a state cryptsetup would write data to (copies out of
+ * sync, primary damaged, segment overlapping the keyslot area, more than one segment).
+ * Partial sectors are read, decrypted, merged and re-encrypted.
  */
-public final class Luks2Volume implements Closeable, Luks2Header.Source
+public final class Luks2Volume implements Closeable, Luks2Header.WritableSource
 {
     public interface ProgressListener
     {
@@ -56,7 +60,7 @@ public final class Luks2Volume implements Closeable, Luks2Header.Source
                         long h = Luks2Native.xtsNew(mk);
                         if (h == 0)
                             throw new Luks2Exception("bad master key size " + mk.length);
-                        return new Luks2Volume(src, seg, size, h);
+                        return new Luks2Volume(src, seg, size, h, writeRefusal(hdr, seg));
                     }
                 }
                 finally
@@ -65,6 +69,25 @@ public final class Luks2Volume implements Closeable, Luks2Header.Source
                 }
             }
         throw new Luks2WrongPassphraseException();
+    }
+
+    /** Why data must not be written to this volume, or null. */
+    static String writeRefusal(Luks2Header hdr, Luks2Header.Segment seg)
+    {
+        if (hdr.copiesOutOfSync)
+            return "the two LUKS2 header copies differ (repair with cryptsetup first)";
+        if (hdr.usedSecondary)
+            return "the primary LUKS2 header is damaged (repair with cryptsetup first)";
+        if (hdr.segments.size() != 1)
+            return "more than one data segment";
+        long protectedEnd = 2 * hdr.hdrSize + hdr.keyslotsSize;
+        for (Luks2Header.Keyslot k : hdr.keyslots)
+            protectedEnd = Math.max(protectedEnd, k.areaOffset + k.areaSize);
+        if (seg.offset < protectedEnd)
+            return "data segment overlaps the LUKS2 header / keyslot area";
+        if (seg.sectorSize != 512 && seg.sectorSize != 1024 && seg.sectorSize != 2048 && seg.sectorSize != 4096)
+            return "unsupported sector size " + seg.sectorSize;
+        return null;
     }
 
     static boolean isSupportedCipher(String spec)
@@ -212,14 +235,41 @@ public final class Luks2Volume implements Closeable, Luks2Header.Source
     private final Luks2Header.Source _src;
     private final Luks2Header.Segment _seg;
     private final long _size;
+    private final String _writeRefusal;
     private long _xts;
+    private boolean _writable;
 
-    private Luks2Volume(Luks2Header.Source src, Luks2Header.Segment seg, long size, long xts)
+    private Luks2Volume(Luks2Header.Source src, Luks2Header.Segment seg, long size, long xts, String writeRefusal)
     {
         _src = src;
         _seg = seg;
         _size = size;
         _xts = xts;
+        _writeRefusal = writeRefusal;
+    }
+
+    /**
+     * Allows writes to the data segment. The device below must already be writable (e.g.
+     * UsbMassStorage.enableWrites). Throws if it isn't or the header state forbids writing.
+     */
+    public synchronized void enableWrites() throws IOException
+    {
+        if (_xts == 0)
+            throw new IOException("volume closed");
+        if (_writeRefusal != null)
+            throw new Luks2Exception("can't write: " + _writeRefusal);
+        if (!(_src instanceof Luks2Header.WritableSource) || !((Luks2Header.WritableSource) _src).isWritable())
+            throw new IOException("the device is read-only");
+        _writable = true;
+    }
+
+    /** Why writes would be refused, or null if {@link #enableWrites()} can work (device permitting). */
+    public String writeRefusal() { return _writeRefusal; }
+
+    @Override
+    public synchronized boolean isWritable()
+    {
+        return _writable && _xts != 0 && ((Luks2Header.WritableSource) _src).isWritable();
     }
 
     /** Size of the decrypted payload in bytes. */
@@ -271,6 +321,79 @@ public final class Luks2Volume implements Closeable, Luks2Header.Source
         {
             Arrays.fill(tmp, (byte) 0);
         }
+    }
+
+    @Override
+    public void writeFully(long off, byte[] buf, int bufOff, int len) throws IOException
+    {
+        write(off, buf, bufOff, len);
+    }
+
+    /** Encrypts and writes bytes [off, off+len) of the payload. Durable after {@link #flush()}. */
+    public synchronized void write(long off, byte[] buf, int bufOff, int len) throws IOException
+    {
+        if (_xts == 0)
+            throw new IOException("volume closed");
+        if (!isWritable())
+            throw new IOException("volume is read-only");
+        if (bufOff < 0 || len < 0 || bufOff > buf.length - len)
+            throw new IndexOutOfBoundsException();
+        if (off < 0 || off > _size - len)
+            throw new IOException("write outside LUKS segment");
+        if (len == 0)
+            return;
+        final int S = _seg.sectorSize;
+        long first = off / S, last = (off + len + S - 1) / S;
+        final int maxSectors = Math.max(1, (1 << 20) / S);
+        long sec = first;
+        int done = 0;
+        Luks2Header.WritableSource dst = (Luks2Header.WritableSource) _src;
+        byte[] tmp = new byte[(int) Math.min(last - first, maxSectors) * S];
+        try
+        {
+            while (sec < last)
+            {
+                int n = (int) Math.min(last - sec, maxSectors);
+                int bytes = n * S;
+                long chunkStart = sec * S;
+                int skip = sec == first ? (int) (off - chunkStart) : 0;
+                int take = Math.min(bytes - skip, len - done);
+                // Partial head / tail sector: keep the rest of its plaintext.
+                if (skip != 0)
+                    readSectors(sec, 1, tmp, 0);
+                int end = skip + take;
+                if (end % S != 0 && (end / S != 0 || skip == 0))
+                    readSectors(sec + end / S, 1, tmp, end / S * S);
+                System.arraycopy(buf, bufOff + done, tmp, skip, take);
+                int r = Luks2Native.xtsEncrypt(_xts, tmp, 0, bytes, S, sec * (S / 512) + _seg.ivTweak);
+                if (r != 0)
+                    throw new IOException("encrypt failed (" + r + ")");
+                dst.writeFully(_seg.offset + chunkStart, tmp, 0, bytes);
+                done += take;
+                sec += n;
+            }
+        }
+        finally
+        {
+            Arrays.fill(tmp, (byte) 0);
+        }
+    }
+
+    /** Reads and decrypts n whole sectors starting at sec into dst[dstOff..]. */
+    private void readSectors(long sec, int n, byte[] dst, int dstOff) throws IOException
+    {
+        final int S = _seg.sectorSize;
+        _src.readFully(_seg.offset + sec * S, dst, dstOff, n * S);
+        int r = Luks2Native.xtsDecrypt(_xts, dst, dstOff, n * S, S, sec * (S / 512) + _seg.ivTweak);
+        if (r != 0)
+            throw new IOException("decrypt failed (" + r + ")");
+    }
+
+    @Override
+    public synchronized void flush() throws IOException
+    {
+        if (_writable && _src instanceof Luks2Header.WritableSource)
+            ((Luks2Header.WritableSource) _src).flush();
     }
 
     @Override

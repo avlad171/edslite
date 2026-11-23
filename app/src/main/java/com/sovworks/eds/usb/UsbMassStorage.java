@@ -9,24 +9,29 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 
 /**
- * READ-ONLY block access to a USB mass-storage device over the Bulk-Only Transport (BOT)
- * with SCSI commands.
+ * Block access to a USB mass-storage device over the Bulk-Only Transport (BOT) with SCSI
+ * commands. Read-only unless {@link #enableWrites} is called.
  *
- * Read-only by construction:
+ * Read-only by default, by construction:
  *  - every command goes through {@link #transport}, which refuses any SCSI opcode not in
- *    {@link #ALLOWED_OPCODES} (identify / readiness / sense / capacity / read);
- *  - the only bytes ever sent to the device are 31-byte command blocks built here; there is
- *    no data-out phase anywhere in this class.
+ *    {@link #ALLOWED_OPCODES} (identify / readiness / sense / capacity / mode sense / read);
+ *    {@link #WRITE_OPCODES} (WRITE 10/16, SYNCHRONIZE CACHE 10) are accepted only after
+ *    {@link #enableWrites}, and only they may have a data-out phase;
+ *  - writes are confined to the byte window given to {@link #enableWrites} (block aligned), so
+ *    a bug in a layer above can't reach a partition table or a LUKS header.
  *
  * Error handling follows BOT 1.0 section 5.3/6.6: stalls are cleared, invalid or phase-error
- * status triggers reset recovery, and reads (idempotent) are retried a few times.
+ * status triggers reset recovery, and commands are retried a few times. Repeating a WRITE with
+ * the same data is safe (the result is the same), so writes are retried like reads.
  */
-public final class UsbMassStorage implements Luks2Header.Source, Closeable
+public final class UsbMassStorage implements Luks2Header.WritableSource, Closeable
 {
     public static final int OP_TEST_UNIT_READY = 0x00, OP_REQUEST_SENSE = 0x03, OP_INQUIRY = 0x12,
-            OP_READ_CAPACITY10 = 0x25, OP_READ10 = 0x28, OP_READ16 = 0x88, OP_SERVICE_ACTION_IN16 = 0x9E;
-    static final int[] ALLOWED_OPCODES = {OP_TEST_UNIT_READY, OP_REQUEST_SENSE, OP_INQUIRY,
+            OP_MODE_SENSE6 = 0x1A, OP_READ_CAPACITY10 = 0x25, OP_READ10 = 0x28, OP_READ16 = 0x88,
+            OP_SERVICE_ACTION_IN16 = 0x9E, OP_WRITE10 = 0x2A, OP_WRITE16 = 0x8A, OP_SYNCHRONIZE_CACHE10 = 0x35;
+    static final int[] ALLOWED_OPCODES = {OP_TEST_UNIT_READY, OP_REQUEST_SENSE, OP_INQUIRY, OP_MODE_SENSE6,
             OP_READ_CAPACITY10, OP_READ10, OP_READ16, OP_SERVICE_ACTION_IN16};
+    static final int[] WRITE_OPCODES = {OP_WRITE10, OP_WRITE16, OP_SYNCHRONIZE_CACHE10};
     private static final int SA_READ_CAPACITY16 = 0x10;
 
     static final int CBW_SIGNATURE = 0x43425355, CSW_SIGNATURE = 0x53425355;
@@ -75,9 +80,13 @@ public final class UsbMassStorage implements Luks2Header.Source, Closeable
     private boolean closed;
     /** Set once the device is known to be unplugged: every later read fails at once. */
     private volatile boolean gone;
+    /** Writes: off until enableWrites; then only inside [winStart, winEnd). */
+    private volatile boolean writesEnabled;
+    private long winStart, winEnd;
+    private boolean dirty, noSyncCache;
 
     // Statistics, for diagnostics.
-    public long commands, resets, retries;
+    public long commands, resets, retries, writeCommands, flushes;
 
     public static UsbMassStorage open(BulkPipe pipe, Log log) throws IOException
     {
@@ -112,6 +121,12 @@ public final class UsbMassStorage implements Luks2Header.Source, Closeable
     {
         if (!closed)
         {
+            if (writesEnabled && dirty && !gone)
+            {
+                try { flush(); }
+                catch (IOException e) { log.log("flush on close failed: " + e.getMessage()); }
+            }
+            writesEnabled = false;
             closed = true;
             pipe.close();
         }
@@ -192,6 +207,156 @@ public final class UsbMassStorage implements Luks2Header.Source, Closeable
         blockCount = last + 1;
     }
 
+    // ------------------------------------------------------------------ writes
+
+    /**
+     * Allows writes to bytes [off, off+len) of the device (must be block aligned). Fails if the
+     * drive reports write protection. Can be called again to change the window.
+     */
+    public synchronized void enableWrites(long off, long len) throws IOException
+    {
+        if (closed)
+            throw new IOException("device closed");
+        if (gone)
+            throw new IOException("USB device was disconnected");
+        if (off < 0 || len <= 0 || off > size() - len || off % blockSize != 0 || len % blockSize != 0)
+            throw new IllegalArgumentException("bad write window " + off + "+" + len);
+        if (isWriteProtected())
+            throw new IOException("the drive is write-protected");
+        winStart = off;
+        winEnd = off + len;
+        writesEnabled = true;
+    }
+
+    /** Back to read-only (after flushing). */
+    public synchronized void disableWrites() throws IOException
+    {
+        if (writesEnabled && dirty && !gone)
+            flush();
+        writesEnabled = false;
+    }
+
+    @Override
+    public boolean isWritable() { return writesEnabled && !closed && !gone; }
+
+    /** MODE SENSE(6) header, WP bit. A drive that can't answer is assumed writable (as Linux sd does). */
+    public synchronized boolean isWriteProtected() throws IOException
+    {
+        byte[] r = new byte[192];
+        for (int[] q : new int[][]{{0x3F, 192}, {0x00, 4}})
+        {
+            try
+            {
+                int n = execute("MODE SENSE(6)", new byte[]{OP_MODE_SENSE6, 0, (byte) q[0], 0, (byte) q[1], 0}, r, q[1], true);
+                if (n >= 4)
+                    return (r[2] & 0x80) != 0;
+            }
+            catch (ScsiException e)
+            {
+                log.log("MODE SENSE page " + q[0] + ": " + e.getMessage());
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public synchronized void writeFully(long off, byte[] buf, int bufOff, int len) throws IOException
+    {
+        if (closed)
+            throw new IOException("device closed");
+        if (gone)
+            throw new IOException("USB device was disconnected");
+        if (!writesEnabled)
+            throw new IOException("device is read-only");
+        if (len < 0 || bufOff < 0 || bufOff > buf.length - len)
+            throw new IndexOutOfBoundsException();
+        if (off < winStart || off > winEnd - len)
+            throw new SecurityException("write outside the allowed range: " + off + "+" + len
+                    + " not in [" + winStart + ", " + winEnd + ")");
+        while (len > 0)
+        {
+            long lba = off / blockSize;
+            int skip = (int) (off % blockSize);
+            if (skip == 0 && len >= blockSize)
+            {
+                int blocks = Math.min(len / blockSize, MAX_TRANSFER / blockSize);
+                writeBlocks(lba, blocks, buf, bufOff);
+                int n = blocks * blockSize;
+                off += n; bufOff += n; len -= n;
+            }
+            else
+            {
+                // Partial block (the window is block aligned, so the block is inside it):
+                // read, merge, write back.
+                int n = Math.min(len, blockSize - skip);
+                readBlocks(lba, 1, tmp, 0);
+                System.arraycopy(buf, bufOff, tmp, skip, n);
+                writeBlocks(lba, 1, tmp, 0);
+                off += n; bufOff += n; len -= n;
+            }
+        }
+    }
+
+    /** Writes {@code count} whole blocks at {@code lba}; count*blockSize <= MAX_TRANSFER. */
+    private void writeBlocks(long lba, int count, byte[] src, int srcOff) throws IOException
+    {
+        if (count <= 0 || lba < 0 || lba > blockCount - count
+                || lba * blockSize < winStart || (lba + count) * blockSize > winEnd)
+            throw new SecurityException("bad write block range " + lba + "+" + count);
+        byte[] c;
+        if (lba + count <= 0xffffffffL && count <= 0xffff)
+        {
+            c = new byte[10];
+            c[0] = (byte) OP_WRITE10;
+            ByteBuffer.wrap(c).putInt(2, (int) lba).putShort(7, (short) count);
+        }
+        else
+        {
+            c = new byte[16];
+            c[0] = (byte) OP_WRITE16;
+            ByteBuffer.wrap(c).putLong(2, lba).putInt(10, count);
+        }
+        int len = count * blockSize;
+        dirty = true;
+        writeCommands++;
+        int n;
+        try
+        {
+            n = execute("WRITE", c, src, srcOff, len, true, true);
+        }
+        catch (ScsiException e)
+        {
+            if (e.sense.key == 7)
+                throw new IOException("the drive is write-protected", e);
+            throw e;
+        }
+        if (n != len)
+            throw new IOException("short write at LBA " + lba + ": " + n + " of " + len + " bytes");
+    }
+
+    /** SYNCHRONIZE CACHE(10) for the whole device. Drives without a cache (ILLEGAL REQUEST) are fine. */
+    @Override
+    public synchronized void flush() throws IOException
+    {
+        if (!writesEnabled || !dirty || noSyncCache)
+            return;
+        if (gone)
+            throw new IOException("USB device was disconnected");
+        flushes++;
+        try
+        {
+            execute("SYNCHRONIZE CACHE", new byte[]{OP_SYNCHRONIZE_CACHE10, 0, 0, 0, 0, 0, 0, 0, 0, 0}, null, 0, true);
+        }
+        catch (ScsiException e)
+        {
+            if (e.sense.key != 5)
+                throw e;
+            log.log("drive does not support SYNCHRONIZE CACHE; assuming write-through");
+            noSyncCache = true;
+        }
+        dirty = false;
+    }
+
     // ------------------------------------------------------------------ reads
 
     @Override
@@ -256,19 +421,26 @@ public final class UsbMassStorage implements Luks2Header.Source, Closeable
 
     private int execute(String what, byte[] cdb, byte[] data, int len, boolean idempotent) throws IOException
     {
-        return execute(what, cdb, data, 0, len, idempotent);
+        return execute(what, cdb, data, 0, len, idempotent, false);
+    }
+
+    private int execute(String what, byte[] cdb, byte[] data, int dataOff, int len, boolean idempotent)
+            throws IOException
+    {
+        return execute(what, cdb, data, dataOff, len, idempotent, false);
     }
 
     /**
      * Runs one command with retries. Returns the number of data bytes received.
      * Throws ScsiException on CHECK CONDITION that retrying doesn't fix.
      */
-    private int execute(String what, byte[] cdb, byte[] data, int dataOff, int len, boolean idempotent)
+    /** out: the data phase goes to the device (writes). */
+    private int execute(String what, byte[] cdb, byte[] data, int dataOff, int len, boolean idempotent, boolean out)
             throws IOException
     {
         try
         {
-            return executeOnce(what, cdb, data, dataOff, len, idempotent);
+            return executeOnce(what, cdb, data, dataOff, len, idempotent, out);
         }
         catch (IOException e)
         {
@@ -278,8 +450,8 @@ public final class UsbMassStorage implements Luks2Header.Source, Closeable
         }
     }
 
-    private int executeOnce(String what, byte[] cdb, byte[] data, int dataOff, int len, boolean idempotent)
-            throws IOException
+    private int executeOnce(String what, byte[] cdb, byte[] data, int dataOff, int len, boolean idempotent,
+                            boolean out) throws IOException
     {
         IOException last = null;
         for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++)
@@ -299,7 +471,7 @@ public final class UsbMassStorage implements Luks2Header.Source, Closeable
             try
             {
                 int[] got = new int[1];
-                int status = transport(cdb, data, dataOff, len, got);
+                int status = transport(cdb, data, dataOff, len, out, got);
                 if (status == 0)
                     return got[0];
                 SenseData s = requestSense();
@@ -339,7 +511,7 @@ public final class UsbMassStorage implements Luks2Header.Source, Closeable
     {
         byte[] s = new byte[18];
         int[] got = new int[1];
-        int st = transport(new byte[]{OP_REQUEST_SENSE, 0, 0, 0, 18, 0}, s, 0, 18, got);
+        int st = transport(new byte[]{OP_REQUEST_SENSE, 0, 0, 0, 18, 0}, s, 0, 18, false, got);
         if (st != 0 || got[0] < 8)
             return new SenseData(-1, -1, -1);
         int code = s[0] & 0x7f;
@@ -356,24 +528,38 @@ public final class UsbMassStorage implements Luks2Header.Source, Closeable
         return false;
     }
 
+    static boolean isWriteOp(int opcode)
+    {
+        for (int op : WRITE_OPCODES)
+            if (op == opcode)
+                return true;
+        return false;
+    }
+
     /**
-     * One BOT command: CBW out, optional data in, CSW in.
+     * One BOT command: CBW out, optional data in or out, CSW in.
      * Returns the CSW status (0 passed, 1 failed). Throws TransportException for anything that
      * needs reset recovery (bad/missing CSW, phase error, failed CBW).
      */
-    private int transport(byte[] cdb, byte[] data, int dataOff, int len, int[] got) throws IOException
+    private int transport(byte[] cdb, byte[] data, int dataOff, int len, boolean out, int[] got) throws IOException
     {
         if (cdb.length < 6 || cdb.length > 16)
             throw new IllegalArgumentException("bad CDB length");
         int op = cdb[0] & 0xff;
-        if (!isAllowed(op))
-            throw new SecurityException(String.format("SCSI opcode 0x%02X is not allowed (read-only)", op));
+        boolean writeOp = isWriteOp(op);
+        if (!isAllowed(op) && !(writeOp && writesEnabled))
+            throw new SecurityException(String.format("SCSI opcode 0x%02X is not allowed (%s)", op,
+                    writeOp ? "writes not enabled" : "not in the allowlist"));
+        if (out && (!writeOp || op == OP_SYNCHRONIZE_CACHE10 || len <= 0))
+            throw new SecurityException(String.format("data-out phase for SCSI opcode 0x%02X", op));
+        if (writeOp && op != OP_SYNCHRONIZE_CACHE10 && !out)
+            throw new SecurityException("WRITE without its data");
         commands++;
         int t = tag++;
         ByteBuffer c = ByteBuffer.wrap(cbw).order(ByteOrder.LITTLE_ENDIAN);
         java.util.Arrays.fill(cbw, (byte) 0);
         c.putInt(0, CBW_SIGNATURE).putInt(4, t).putInt(8, len);
-        cbw[12] = (byte) (len > 0 ? 0x80 : 0x00); // data-in only
+        cbw[12] = (byte) (len > 0 && !out ? 0x80 : 0x00); // direction: 0x80 data-in, 0x00 data-out / none
         cbw[13] = 0; // LUN 0
         cbw[14] = (byte) cdb.length;
         System.arraycopy(cdb, 0, cbw, 15, cdb.length);
@@ -382,7 +568,24 @@ public final class UsbMassStorage implements Luks2Header.Source, Closeable
             throw new TransportException("CBW not accepted");
 
         int received = 0;
-        if (len > 0)
+        if (len > 0 && out)
+        {
+            while (received < len)
+            {
+                int n = pipe.bulkOut(data, dataOff + received, len - received, CMD_TIMEOUT_MS);
+                if (n < 0)
+                {
+                    // The device stalled the OUT pipe (it takes less than announced) or timed out:
+                    // clear it and read the CSW; its residue / status tell what happened.
+                    pipe.clearHalt(false);
+                    break;
+                }
+                if (n == 0)
+                    break;
+                received += n;
+            }
+        }
+        else if (len > 0)
         {
             int mps = pipe.maxPacketSize();
             while (received < len)

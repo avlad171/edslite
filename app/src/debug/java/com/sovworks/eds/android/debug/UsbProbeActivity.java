@@ -143,6 +143,7 @@ public class UsbProbeActivity extends Activity
                     dev.removable ? " (removable)" : ""));
             out(String.format("Capacity: %d blocks x %d B = %.2f GB  (open took %d ms)", dev.blockCount(),
                     dev.blockSize(), dev.size() / 1e9, SystemClock.elapsedRealtime() - t0));
+            out("Write-protected (MODE SENSE): " + (dev.isWriteProtected() ? "yes" : "no") + " (nothing is written)");
 
             PartitionTable pt = PartitionTable.read(dev, dev.blockSize());
             out("Partition table: " + pt.scheme + (pt.diskGuid.isEmpty() ? "" : " disk " + pt.diskGuid));

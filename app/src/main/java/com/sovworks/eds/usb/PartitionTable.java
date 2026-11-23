@@ -28,7 +28,8 @@ public final class PartitionTable
     public static final String TYPE_LINUX_FS = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
     public static final String TYPE_LINUX_LVM = "E6D6D379-F507-44C2-A23C-238F2A3DF928";
 
-    public static final class Partition implements Luks2Header.Source
+    /** A partition's byte range. Writable if the device is (the table itself is never written). */
+    public static final class Partition implements Luks2Header.WritableSource
     {
         public final int number;          // 1-based; 0 = whole device
         public final long offset, length; // bytes
@@ -52,6 +53,32 @@ public final class PartitionTable
             if (off < 0 || len < 0 || off > length - len)
                 throw new IOException("read outside partition " + number);
             dev.readFully(offset + off, buf, bufOff, len);
+        }
+
+        /** The device this partition is on. */
+        public Luks2Header.Source device() { return dev; }
+
+        @Override
+        public boolean isWritable()
+        {
+            return dev instanceof Luks2Header.WritableSource && ((Luks2Header.WritableSource) dev).isWritable();
+        }
+
+        @Override
+        public void writeFully(long off, byte[] buf, int bufOff, int len) throws IOException
+        {
+            if (!isWritable())
+                throw new IOException("partition " + number + " is read-only");
+            if (off < 0 || len < 0 || off > length - len)
+                throw new IOException("write outside partition " + number);
+            ((Luks2Header.WritableSource) dev).writeFully(offset + off, buf, bufOff, len);
+        }
+
+        @Override
+        public void flush() throws IOException
+        {
+            if (isWritable())
+                ((Luks2Header.WritableSource) dev).flush();
         }
 
         @Override

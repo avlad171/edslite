@@ -4,7 +4,11 @@ import com.sovworks.eds.fs.RandomAccessIO;
 
 import java.io.IOException;
 
-/** Read-only {@link RandomAccessIO} view of a {@link Luks2Header.Source}; every write method throws. */
+/**
+ * {@link RandomAccessIO} view of a {@link Luks2Header.Source}. Writes work only on a
+ * {@link Luks2Header.WritableSource} that is writable (and never change its length); otherwise
+ * every write method throws.
+ */
 public final class SourceIO implements RandomAccessIO
 {
     private final Luks2Header.Source src;
@@ -43,9 +47,26 @@ public final class SourceIO implements RandomAccessIO
 
     @Override public synchronized long getFilePointer() { return pos; }
     @Override public long length() throws IOException { return src.size(); }
-    @Override public void write(int b) throws IOException { throw new IOException("read-only"); }
-    @Override public void write(byte[] b, int off, int len) throws IOException { throw new IOException("read-only"); }
-    @Override public void flush() { }
-    @Override public void setLength(long newLength) throws IOException { throw new IOException("read-only"); }
+    @Override public void write(int b) throws IOException { write(new byte[]{(byte) b}, 0, 1); }
+
+    @Override
+    public synchronized void write(byte[] b, int off, int len) throws IOException
+    {
+        if (!(src instanceof Luks2Header.WritableSource) || !((Luks2Header.WritableSource) src).isWritable())
+            throw new IOException("read-only");
+        if (pos > src.size() - len)
+            throw new IOException("write past the end of the volume");
+        ((Luks2Header.WritableSource) src).writeFully(pos, b, off, len);
+        pos += len;
+    }
+
+    @Override
+    public void flush() throws IOException
+    {
+        if (src instanceof Luks2Header.WritableSource && ((Luks2Header.WritableSource) src).isWritable())
+            ((Luks2Header.WritableSource) src).flush();
+    }
+
+    @Override public void setLength(long newLength) throws IOException { throw new IOException("fixed size"); }
     @Override public void close() { }
 }

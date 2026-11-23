@@ -56,6 +56,47 @@ for n in dirty-ext4 dirty-1k; do
   [ $crashes -eq 0 ] && ok "$n: $runs runs over $R0 reads, no crashes" || bad "$n: $crashes of $runs runs crashed"
 done
 
+echo "== LUKS2 / LVM2 writes (Luks2Volume.write), checked by Linux"
+J=${JAVA_HOME:-$(ls -d "$HOME"/.local/jdk/*/Contents/Home 2>/dev/null | head -1)}
+if [ -x "$J/bin/javac" ]; then
+  mkdir -p "$OUT/cls"
+  cc -O2 -shared -fPIC -w -DAES_128 -I"$J/include" -I"$J/include/darwin" -I"$J/include/linux" -I"$N/aes" -I"$N/crypto" \
+     -I"$N/argon2/include" -I"$N/argon2/src" "$N/luks/edsluks.c" "$N/luks/edsluks_xts.c" "$N/aes/aeskey.c" "$N/aes/aescrypt.c" \
+     "$N/aes/aestab.c" "$N/argon2/src/argon2.c" "$N/argon2/src/core.c" "$N/argon2/src/encoding.c" "$N/argon2/src/ref.c" \
+     "$N/argon2/src/thread.c" "$N/argon2/src/blake2/blake2b.c" -o "$OUT/libedsluks.dylib"
+  cp "$OUT/libedsluks.dylib" "$OUT/libedsluks.so"
+  FS=$R/app/src/main/java/com/sovworks/eds/fs
+  "$J/bin/javac" -nowarn -d "$OUT/cls" "$R"/app/src/main/java/com/sovworks/eds/luks2/*.java "$FS/RandomAccessIO.java" \
+     "$FS/DataInput.java" "$FS/DataOutput.java" "$FS/RandomStorageAccess.java" "$HERE"/com/sovworks/eds/luks2/*.java
+  JR="$J/bin/java -Djava.library.path=$OUT -cp $OUT/cls"
+  for n in luks-512 luks-4k; do
+    cp "$IMG/$n.img" "$OUT/$n-w.img"
+    if $JR com.sovworks.eds.luks2.Luks2WriteTest "$OUT/$n-w.img" test-passphrase 1 "$OUT/$n-w.sha256" > "$OUT/$n-w.log"
+    then ok "$n: $(grep -c '  ok' "$OUT/$n-w.log") write checks (bounds, read-back, header untouched, refusals)"
+    else bad "$n: write checks"; grep FAIL "$OUT/$n-w.log"; fi
+  done
+  cp "$IMG/luks-lvm.img" "$OUT/luks-lvm-w.img"
+  if $JR com.sovworks.eds.luks2.Lvm2WriteTest "$OUT/luks-lvm-w.img" test-passphrase 3 "$OUT/luks-lvm-w.sha256" > "$OUT/lvm-w.log"
+  then ok "luks-lvm: $(grep -c '  ok' "$OUT/lvm-w.log") write checks (per LV, PV outside the LVs untouched)"
+  else bad "luks-lvm: write checks"; grep FAIL "$OUT/lvm-w.log"; fi
+  # Linux: cryptsetup / LVM open the written images; the decrypted data must equal the models
+  python3 "$HERE/../vm/run-vm.py" --timeout 600 --disk "$OUT/luks-512-w.img" --disk "$OUT/luks-4k-w.img" \
+     --disk "$OUT/luks-lvm-w.img" "$HERE/guest-check-luks-writes.sh" > "$OUT/vm-w.log" 2>&1 || true
+  exp() { case $1 in vda) cat "$OUT/luks-512-w.sha256";; vdb) cat "$OUT/luks-4k-w.sha256";; esac; }
+  for d in vda vdb; do
+    got=$(sed -n "s/^RESULT $d \([0-9a-f]*\) header=ok.*/\1/p" "$OUT/vm-w.log")
+    [ -n "$got" ] && [ "$got" = "$(exp $d)" ] && ok "$d: cryptsetup decrypts the written image to the model" || { bad "$d: Linux check"; grep "RESULT $d" "$OUT/vm-w.log"; }
+  done
+  grep -q "^RESULT vda .*slot2=yes" "$OUT/vm-w.log" && ok "luks-512: second keyslot still opens" || bad "luks-512: second keyslot"
+  for lv in root home; do
+    got=$(sed -n "s/^RESULT lv-$lv \([0-9a-f]*\)$/\1/p" "$OUT/vm-w.log"); want=$(sed -n "s/^$lv //p" "$OUT/luks-lvm-w.sha256")
+    [ -n "$got" ] && [ "$got" = "$want" ] && ok "LV $lv: Linux reads the model" || { bad "LV $lv: Linux check"; grep "RESULT lv-$lv" "$OUT/vm-w.log"; }
+  done
+  grep -q "^RESULT vgck ok" "$OUT/vm-w.log" && ok "vgck: LVM metadata intact" || bad "vgck"
+else
+  echo "SKIP no JDK (set JAVA_HOME)"
+fi
+
 echo "== corrupted journals (random byte changes in the log)"
 for n in dirty-ext4 dirty-1k dirty-dj dirty-ext3; do
   ext=$("$DEBUGFS" -R "stat <8>" "$IMG/$n.img" 2>/dev/null | tr ',' '\n' | sed -n 's/.*(\([0-9]*\)-\([0-9]*\)):\([0-9]*\)-\([0-9]*\).*/\3 \4/p')

@@ -32,6 +32,22 @@ public final class Luks2Header
         void readFully(long off, byte[] buf, int bufOff, int len) throws IOException;
     }
 
+    /**
+     * A Source that can also be written: the data path of a USB drive (device, partition, LVM
+     * volume, LUKS volume). Each layer checks its own bounds; nothing here writes headers.
+     */
+    public interface WritableSource extends Source
+    {
+        /** True if writes are enabled on this layer and every layer below it. */
+        boolean isWritable();
+
+        /** Writes exactly len bytes at off or throws. Durable only after {@link #flush()}. */
+        void writeFully(long off, byte[] buf, int bufOff, int len) throws IOException;
+
+        /** Makes every completed write durable (SYNCHRONIZE CACHE on a USB drive). */
+        void flush() throws IOException;
+    }
+
     static final byte[] MAGIC1 = {'L', 'U', 'K', 'S', (byte) 0xBA, (byte) 0xBE};
     static final byte[] MAGIC2 = {'S', 'K', 'U', 'L', (byte) 0xBA, (byte) 0xBE};
     static final int BIN_SIZE = 4096, CSUM_OFF = 448, CSUM_LEN = 64;

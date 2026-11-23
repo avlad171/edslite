@@ -16,7 +16,8 @@ import java.util.zip.CRC32;
  */
 public class UsbSimTest
 {
-    enum Fault { NONE, CBW_FAIL, DATA_TIMEOUT, BAD_TAG, PHASE_ERROR, UNIT_ATTENTION, ZLP_BEFORE_CSW, DATA_STALL_CSW_OK, SHORT_GOOD }
+    enum Fault { NONE, CBW_FAIL, DATA_TIMEOUT, BAD_TAG, PHASE_ERROR, UNIT_ATTENTION, ZLP_BEFORE_CSW, DATA_STALL_CSW_OK, SHORT_GOOD,
+        OUT_STALL, OUT_TIMEOUT, NO_SYNC_CACHE }
 
     /** Simulated BOT device backed by an image. Records everything the host sends. */
     static final class SimDevice implements BulkPipe
@@ -24,8 +25,11 @@ public class UsbSimTest
         final byte[] img; final int bs; final int mps = 1024; final int maxChunk;
         final List<byte[]> sentOut = new ArrayList<>();
         final List<Fault> faults = new ArrayList<>(); // per command, consumed in order
-        boolean connected = true, needReset, unitAttentionPending;
-        int resets, cmds;
+        boolean connected = true, needReset, unitAttentionPending, writeProtected, allowWrites;
+        int resets, cmds, writes, syncs;
+        long unplugAfterOutBytes = -1; // unplug once this many data-out bytes were taken
+        // data-out phase in progress
+        int outLeft, outPos; boolean outStalled; Fault outFault = Fault.NONE; int outTag, outStatus;
         // pending response
         byte[] data; int dataPos; byte[] csw; boolean stalled, zlp;
         int senseKey;
@@ -36,6 +40,8 @@ public class UsbSimTest
 
         public int bulkOut(byte[] b, int off, int len, int t)
         {
+            if (outLeft > 0 || outStalled)
+                return dataOut(b, off, len); // a stalled OUT pipe refuses data until cleared
             sentOut.add(Arrays.copyOfRange(b, off, off + len));
             if (!connected || needReset) return -1;
             Fault f = faults.isEmpty() ? Fault.NONE : faults.remove(0);
@@ -45,10 +51,26 @@ public class UsbSimTest
             ByteBuffer c = ByteBuffer.wrap(b, off, len).order(ByteOrder.LITTLE_ENDIAN);
             if (c.getInt(off) != UsbMassStorage.CBW_SIGNATURE) throw new AssertionError("bad CBW sig");
             int tag = c.getInt(off + 4), dlen = c.getInt(off + 8), flags = b[off + 12] & 0xff;
-            if (dlen > 0 && flags != 0x80) throw new AssertionError("data-OUT CBW");
             byte[] cdb = Arrays.copyOfRange(b, off + 15, off + 15 + b[off + 14]);
             int op = cdb[0] & 0xff;
-            if (!UsbMassStorage.isAllowed(op)) throw new AssertionError("disallowed opcode " + op);
+            boolean wop = op == 0x2A || op == 0x8A;
+            if (dlen > 0 && flags != 0x80 && !wop) throw new AssertionError("data-OUT CBW for opcode " + op);
+            if (wop && (flags != 0 || dlen <= 0)) throw new AssertionError("WRITE without data-out");
+            if (!UsbMassStorage.isAllowed(op) && !(allowWrites && (wop || op == 0x35)))
+                throw new AssertionError("disallowed opcode " + op);
+            if (wop)
+            {
+                ByteBuffer cb = ByteBuffer.wrap(cdb);
+                long lba = op == 0x2A ? cb.getInt(2) & 0xffffffffL : cb.getLong(2);
+                int n = op == 0x2A ? cb.getShort(7) & 0xffff : cb.getInt(10);
+                if (n * bs != dlen) throw new AssertionError("WRITE length mismatch");
+                writes++;
+                outTag = tag; outFault = f; outLeft = dlen; outPos = (int) (lba * bs); outStalled = false; outStatus = 0;
+                if (writeProtected) { outStatus = 1; senseKey = 7; }
+                if ((lba + n) * bs > img.length) { outStatus = 1; senseKey = 5; }
+                data = null; csw = null;
+                return 31;
+            }
             int status = 0;
             byte[] resp = new byte[0];
             if (f == Fault.UNIT_ATTENTION) unitAttentionPending = true;
@@ -62,6 +84,8 @@ public class UsbSimTest
                 case 0x00: break;
                 case 0x03: resp = new byte[18]; resp[0] = 0x70; resp[2] = (byte) senseKey; resp[12] = 0x28; senseKey = 0; break;
                 case 0x25: resp = ByteBuffer.allocate(8).putInt(img.length / bs - 1).putInt(bs).array(); break;
+                case 0x1A: resp = new byte[4]; resp[0] = 3; resp[2] = (byte) (writeProtected ? 0x80 : 0); break;
+                case 0x35: syncs++; if (f == Fault.NO_SYNC_CACHE) { status = 1; senseKey = 5; } break;
                 case 0x28: case 0x88:
                 {
                     ByteBuffer cb = ByteBuffer.wrap(cdb);
@@ -87,9 +111,44 @@ public class UsbSimTest
             return 31;
         }
 
+        /** Data-out phase of a WRITE: takes data into the image (unless failing), then the CSW is ready. */
+        int dataOut(byte[] b, int off, int len)
+        {
+            if (!connected) return -1;
+            if (outStalled) return -1;
+            int n = Math.min(len, outLeft);
+            if (outFault == Fault.OUT_STALL && outLeft > 2 * mps) { n = 2 * mps; outStalled = true; }
+            if (outFault == Fault.OUT_TIMEOUT) { n = Math.min(n, mps); outLeft -= n; outPos += n; needReset = true; outLeft = 0; return n; }
+            if (unplugAfterOutBytes >= 0)
+            {
+                if (unplugAfterOutBytes == 0) { connected = false; return -1; }
+                n = (int) Math.min(n, unplugAfterOutBytes); unplugAfterOutBytes -= n;
+            }
+            if (outStatus == 0) System.arraycopy(b, off, img, outPos, n);
+            outPos += n; outLeft -= n;
+            if (outStalled)
+            {
+                // device takes the rest as an error: CSW with residue, MEDIUM ERROR
+                int residue = outLeft; outLeft = 0; outStatus = 1; senseKey = 3;
+                csw = cswOf(outTag, residue, 1);
+                return n;
+            }
+            if (outLeft == 0)
+                csw = cswOf(outTag, 0, outFault == Fault.PHASE_ERROR ? 2 : outStatus);
+            if (outLeft == 0 && outFault == Fault.BAD_TAG) csw = cswOf(outTag + 7, 0, 0);
+            return n;
+        }
+
+        static byte[] cswOf(int tag, int residue, int status)
+        {
+            return ByteBuffer.allocate(13).order(ByteOrder.LITTLE_ENDIAN).putInt(UsbMassStorage.CSW_SIGNATURE)
+                    .putInt(tag).putInt(residue).put((byte) status).array();
+        }
+
         public int bulkIn(byte[] b, int off, int len, int t)
         {
             if (!connected) return -1;
+            if (outLeft > 0) return -1; // host must finish the data-out phase first
             if (data != null && dataPos < data.length)
             {
                 int n = Math.min(Math.min(len, data.length - dataPos), maxChunk);
@@ -106,8 +165,8 @@ public class UsbSimTest
             return 13;
         }
 
-        public boolean clearHalt(boolean in) { if (!connected) return false; if (in) stalled = false; return true; }
-        public boolean massStorageReset() { if (!connected) return false; resets++; needReset = false; data = null; csw = null; stalled = false; return true; }
+        public boolean clearHalt(boolean in) { if (!connected) return false; if (in) stalled = false; else outStalled = false; return true; }
+        public boolean massStorageReset() { if (!connected) return false; resets++; needReset = false; data = null; csw = null; stalled = false; outLeft = 0; outStalled = false; return true; }
         public boolean isConnected() { return connected; }
         public void close() { }
     }
@@ -189,9 +248,138 @@ public class UsbSimTest
             catch (IOException e) { check(e.getMessage().contains("disconnected"), "unplug reported: " + e.getMessage()); }
             check((System.nanoTime() - t0) / 1e6 < 1000, "unplug detected quickly");
         }
+        writeTests();
         gptTests();
         System.out.println(failures == 0 ? "ALL PASSED" : failures + " FAILED");
         System.exit(failures == 0 ? 0 : 1);
+    }
+
+    // ---------------------------------------------------------------- writes
+
+    static void writeTests() throws IOException
+    {
+        Random rnd = new Random(7);
+        for (int bs : new int[]{512, 4096})
+        {
+            System.out.println("== writes, block size " + bs);
+            byte[] img = new byte[bs * 4096];
+            rnd.nextBytes(img);
+            byte[] model = img.clone();
+            SimDevice sim = new SimDevice(img, bs, 16384);
+            UsbMassStorage d = UsbMassStorage.open(sim, m -> { });
+            long winOff = 64L * bs, winLen = 3000L * bs;
+
+            try { d.writeFully(winOff, new byte[10], 0, 10); check(false, "write refused before enableWrites"); }
+            catch (IOException e) { check(!d.isWritable() && sim.writes == 0, "write refused before enableWrites"); }
+
+            sim.writeProtected = true;
+            try { d.enableWrites(winOff, winLen); check(false, "write-protected drive refused"); }
+            catch (IOException e) { check(e.getMessage().contains("write-protected") && !d.isWritable(), "write-protected drive refused"); }
+            sim.writeProtected = false;
+
+            try { d.enableWrites(winOff + 1, winLen); check(false, "unaligned window refused"); }
+            catch (IllegalArgumentException e) { check(true, "unaligned window refused"); }
+
+            sim.allowWrites = true;
+            d.enableWrites(winOff, winLen);
+            check(d.isWritable(), "writes enabled for [" + winOff + ", " + (winOff + winLen) + ")");
+
+            // random writes, all alignments, some crossing the 120 KiB command limit
+            for (int i = 0; i < 300; i++)
+            {
+                int len = rnd.nextInt(i % 10 == 0 ? 300_000 : 9000) + 1;
+                long off = winOff + (long) rnd.nextInt((int) winLen - len);
+                byte[] buf = new byte[len];
+                rnd.nextBytes(buf);
+                d.writeFully(off, buf, 0, len);
+                System.arraycopy(buf, 0, model, (int) off, len);
+            }
+            check(Arrays.equals(img, model), "300 random unaligned writes: device = model (" + sim.writes + " WRITEs)");
+            byte[] rb = new byte[(int) winLen];
+            d.readFully(winOff, rb, 0, rb.length);
+            check(Arrays.equals(rb, Arrays.copyOfRange(model, (int) winOff, (int) (winOff + winLen))), "read back matches");
+
+            for (long[] bad : new long[][]{{winOff - 1, 2}, {winOff + winLen - 1, 2}, {0, 512}, {img.length - 512, 512}})
+            {
+                try { d.writeFully(bad[0], new byte[(int) bad[1]], 0, (int) bad[1]); check(false, "write outside window refused"); }
+                catch (SecurityException e) { check(Arrays.equals(img, model), "write at " + bad[0] + "+" + bad[1] + " outside the window refused"); }
+            }
+
+            for (Fault f : new Fault[]{Fault.CBW_FAIL, Fault.OUT_TIMEOUT, Fault.BAD_TAG, Fault.PHASE_ERROR, Fault.UNIT_ATTENTION})
+            {
+                sim.faults.add(f);
+                byte[] buf = new byte[3 * bs + 100];
+                rnd.nextBytes(buf);
+                long off = winOff + 5L * bs + 17;
+                boolean ok;
+                try
+                {
+                    d.writeFully(off, buf, 0, buf.length);
+                    System.arraycopy(buf, 0, model, (int) off, buf.length);
+                    ok = Arrays.equals(img, model);
+                }
+                catch (IOException e) { ok = false; System.out.println("    " + e); }
+                check(ok, "write recovers from " + f + " (resets so far " + d.resets + ")");
+            }
+
+            sim.faults.add(Fault.OUT_STALL);
+            byte[] big = new byte[bs * 16];
+            try { d.writeFully(winOff, big, 0, big.length); check(false, "stalled write reported"); }
+            catch (UsbMassStorage.ScsiException e)
+            {
+                check(e.sense.key == 3, "stalled write reported as " + e.sense);
+                System.arraycopy(img, (int) winOff, model, (int) winOff, big.length); // partially written: whatever the device has
+            }
+            byte[] after = new byte[bs * 4];
+            rnd.nextBytes(after);
+            d.writeFully(winOff + 100L * bs, after, 0, after.length);
+            System.arraycopy(after, 0, model, (int) winOff + 100 * bs, after.length);
+            check(Arrays.equals(img, model), "writes fine after a stall");
+
+            int s0 = sim.syncs;
+            d.flush();
+            check(sim.syncs == s0 + 1, "flush sends SYNCHRONIZE CACHE");
+            d.flush();
+            check(sim.syncs == s0 + 1, "flush with nothing written sends nothing");
+            d.writeFully(winOff, new byte[1], 0, 1); model[(int) winOff] = 0;
+            sim.faults.add(Fault.NO_SYNC_CACHE);
+            d.flush();
+            check(true, "drive without SYNCHRONIZE CACHE: flush succeeds");
+
+            // everything went out as CBWs (data-out only after WRITE CBWs)
+            boolean ok = true;
+            for (byte[] o : sim.sentOut)
+                ok &= o.length == 31 && o[0] == 0x55 && o[1] == 0x53;
+            check(ok, sim.sentOut.size() + " CBWs, all well-formed");
+
+            int s1 = sim.syncs;
+            d.writeFully(winOff + 9, new byte[]{4}, 0, 1); model[(int) winOff + 9] = 4;
+            d.flush();
+            check(sim.syncs == s1 && Arrays.equals(img, model), "no SYNCHRONIZE CACHE again once unsupported");
+            d.close();
+
+            SimDevice sim3 = new SimDevice(img, bs, 16384);
+            sim3.allowWrites = true;
+            UsbMassStorage d3 = UsbMassStorage.open(sim3, m -> { });
+            d3.enableWrites(winOff, winLen);
+            d3.writeFully(winOff + 7, new byte[]{1, 2, 3}, 0, 3); System.arraycopy(new byte[]{1, 2, 3}, 0, model, (int) winOff + 7, 3);
+            d3.close();
+            check(sim3.syncs == 1 && Arrays.equals(img, model), "close flushes");
+
+            // unplug in the middle of a write: reported, no hang, later writes fail at once
+            SimDevice sim2 = new SimDevice(img, bs, 16384);
+            sim2.allowWrites = true;
+            UsbMassStorage d2 = UsbMassStorage.open(sim2, m -> { });
+            d2.enableWrites(winOff, winLen);
+            sim2.unplugAfterOutBytes = bs * 3L;
+            long t0 = System.nanoTime();
+            try { d2.writeFully(winOff, new byte[bs * 64], 0, bs * 64); check(false, "unplug during write reported"); }
+            catch (IOException e) { check(e.getMessage().contains("disconnected"), "unplug during write reported: " + e.getMessage()); }
+            check((System.nanoTime() - t0) / 1e6 < 2000, "unplug during write detected quickly");
+            try { d2.writeFully(winOff, new byte[bs], 0, bs); check(false, "write after unplug refused"); }
+            catch (IOException e) { check(!d2.isWritable(), "write after unplug refused at once"); }
+            d2.close();
+        }
     }
 
     // ---------------------------------------------------------------- partition tables
