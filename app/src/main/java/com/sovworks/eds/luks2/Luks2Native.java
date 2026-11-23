@@ -25,6 +25,8 @@ final class Luks2Native
     /** Decrypt in place, plain64 IV starting at iv0 (512-byte units), +sectorSize/512 per sector.
      *  @return 0 or errno */
     static native int xtsDecrypt(long handle, byte[] buf, int off, int len, int sectorSize, long iv0);
+    /** Encrypt in place, same IV rule. @return 0 or errno */
+    static native int xtsEncrypt(long handle, byte[] buf, int off, int len, int sectorSize, long iv0);
 
     private static volatile boolean loaded;
 
