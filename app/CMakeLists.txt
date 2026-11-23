@@ -115,10 +115,11 @@ target_compile_definitions( edsext4 PRIVATE
 target_compile_options( edsext4 PRIVATE -O2 -UNDEBUG -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wno-unused-parameter )
 target_link_libraries( edsext4 ${log-lib} )
 
-# LUKS2 crypto (Argon2 reference + AES-XTS on Gladman AES). Read-only: decrypt only.
+# LUKS2 crypto (Argon2 reference + AES-XTS on Gladman AES).
 add_library( edsluks
              SHARED
              src/main/native/luks/edsluks.c
+             src/main/native/luks/edsluks_xts.c
              src/main/native/aes/aeskey.c src/main/native/aes/aescrypt.c src/main/native/aes/aestab.c
              src/main/native/argon2/src/argon2.c src/main/native/argon2/src/core.c
              src/main/native/argon2/src/encoding.c src/main/native/argon2/src/ref.c

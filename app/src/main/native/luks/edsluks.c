@@ -1,5 +1,5 @@
 /*
- * EDS LUKS2 native crypto: Argon2 KDF and AES-XTS (plain64 IV) sector decryption.
+ * EDS LUKS2 native crypto: Argon2 KDF and AES-XTS (plain64 IV) sector encryption.
  * Copyright (C) 2026 EDS Lite contributors. GPLv2+.
  *
  * Java side: com.sovworks.eds.luks2.Luks2Native
@@ -9,8 +9,9 @@
  * Argon2 runs here because LUKS2 defaults use up to 1 GiB, which does not fit
  * in an Android Java heap.
  *
- * READ-ONLY: only decryption is exposed. (Encryption will be added together
- * with the write path, behind the filesystem layer.)
+ * XTS itself is in edsluks_xts.c (pure C, shared with the desktop tests).
+ * Encryption is exposed for the (future) write path; callers must keep
+ * writes inside the data segment (Luks2Volume does the bounds checks).
  *
  * NOTE: Gladman AES is table-based (not constant-time). Fine for a phone
  * holding its own keys against remote attackers; a local cache-timing
@@ -22,82 +23,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "aes.h"
+#include "edsluks_xts.h"
 #include "argon2.h"
 
-typedef struct {
-	aes_encrypt_ctx tweak;   /* key2: encrypts the IV */
-	aes_decrypt_ctx data;    /* key1: decrypts data   */
-} xts_ctx;
-
-static void wipe(void *p, size_t n)
-{
-	volatile uint8_t *v = p;
-	while (n--)
-		*v++ = 0;
-}
-
-static void gf_mulx(uint8_t t[16])
-{
-	uint8_t carry = 0;
-	for (int i = 0; i < 16; i++) {
-		uint8_t c = t[i] >> 7;
-		t[i] = (uint8_t)((t[i] << 1) | carry);
-		carry = c;
-	}
-	if (carry)
-		t[0] ^= 0x87;
-}
-
-/* Decrypts len bytes (multiple of sector_size) in place. IV of the first
- * sector is iv0 (plain64, little-endian, in 512-byte units), +sector_size/512
- * per sector: cryptsetup sets LUKS2 up without iv_large_sectors, so the IV
- * counts 512-byte units even with 4096-byte sectors. */
-static int xts_decrypt(const xts_ctx *x, uint8_t *buf, size_t len, uint32_t sector_size, uint64_t iv0)
-{
-	if (sector_size < 512 || sector_size > 4096 || (sector_size & (sector_size - 1)) || len % sector_size)
-		return EINVAL;
-	for (size_t off = 0; off < len; off += sector_size, iv0 += sector_size / 512) {
-		uint8_t t[16] = {0};
-		for (int i = 0; i < 8; i++)
-			t[i] = (uint8_t)(iv0 >> (8 * i));
-		aes_encrypt(t, t, &x->tweak);
-		for (uint32_t b = 0; b < sector_size; b += 16) {
-			uint8_t *p = buf + off + b;
-			for (int i = 0; i < 16; i++) p[i] ^= t[i];
-			aes_decrypt(p, p, &x->data);
-			for (int i = 0; i < 16; i++) p[i] ^= t[i];
-			gf_mulx(t);
-		}
-		wipe(t, sizeof t);
-	}
-	return 0;
-}
-
-static xts_ctx *xts_new(const uint8_t *key, size_t keylen)
-{
-	if (keylen != 32 && keylen != 64)
-		return NULL;
-	xts_ctx *x = calloc(1, sizeof(*x));
-	if (!x)
-		return NULL;
-	int half = (int)keylen / 2;
-	if (aes_decrypt_key(key, half, &x->data) != EXIT_SUCCESS ||
-	    aes_encrypt_key(key + half, half, &x->tweak) != EXIT_SUCCESS) {
-		wipe(x, sizeof(*x));
-		free(x);
-		return NULL;
-	}
-	return x;
-}
-
-static void xts_free(xts_ctx *x)
-{
-	if (x) {
-		wipe(x, sizeof(*x));
-		free(x);
-	}
-}
+#define wipe luks_xts_wipe
 
 /* ------------------------------------------------------------------ JNI */
 
@@ -192,7 +121,7 @@ JNIEXPORT jlong JNICALL JFN(xtsNew)(JNIEnv *env, jclass cls, jbyteArray key)
 	jbyte *k = get_bytes(env, key, &kl);
 	if (!k)
 		return 0;
-	xts_ctx *x = xts_new((uint8_t *)k, (size_t)kl);
+	luks_xts *x = luks_xts_new((uint8_t *)k, (size_t)kl);
 	release_wiped(env, key, k, kl);
 	return (jlong)(intptr_t)x;
 }
@@ -200,7 +129,7 @@ JNIEXPORT jlong JNICALL JFN(xtsNew)(JNIEnv *env, jclass cls, jbyteArray key)
 JNIEXPORT void JNICALL JFN(xtsFree)(JNIEnv *env, jclass cls, jlong h)
 {
 	(void)env; (void)cls;
-	xts_free((xts_ctx *)(intptr_t)h);
+	luks_xts_free((luks_xts *)(intptr_t)h);
 }
 
 /* Decrypts buf[off, off+len) in place. Returns 0 or errno. */
@@ -213,7 +142,22 @@ JNIEXPORT jint JNICALL JFN(xtsDecrypt)(JNIEnv *env, jclass cls, jlong h, jbyteAr
 	jbyte *b = (*env)->GetPrimitiveArrayCritical(env, buf, NULL);
 	if (!b)
 		return ENOMEM;
-	int r = xts_decrypt((xts_ctx *)(intptr_t)h, (uint8_t *)b + off, (size_t)len, (uint32_t)sectorSize, (uint64_t)iv0);
+	int r = luks_xts_decrypt((luks_xts *)(intptr_t)h, (uint8_t *)b + off, (size_t)len, (uint32_t)sectorSize, (uint64_t)iv0);
+	(*env)->ReleasePrimitiveArrayCritical(env, buf, b, 0);
+	return r;
+}
+
+/* Encrypts buf[off, off+len) in place. Returns 0 or errno. */
+JNIEXPORT jint JNICALL JFN(xtsEncrypt)(JNIEnv *env, jclass cls, jlong h, jbyteArray buf, jint off, jint len,
+				       jint sectorSize, jlong iv0)
+{
+	(void)cls;
+	if (!h || off < 0 || len < 0 || off + len > (*env)->GetArrayLength(env, buf))
+		return EINVAL;
+	jbyte *b = (*env)->GetPrimitiveArrayCritical(env, buf, NULL);
+	if (!b)
+		return ENOMEM;
+	int r = luks_xts_encrypt((luks_xts *)(intptr_t)h, (uint8_t *)b + off, (size_t)len, (uint32_t)sectorSize, (uint64_t)iv0);
 	(*env)->ReleasePrimitiveArrayCritical(env, buf, b, 0);
 	return r;
 }
