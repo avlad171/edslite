@@ -56,7 +56,7 @@ public class CryptoSelfTest
         for (int s = 0; s < pt.length / sector; s++)
         {
             byte[] t = new byte[16];
-            long iv = iv0 + s;
+            long iv = iv0 + (long) s * (sector / 512); // dm-crypt plain64: 512-byte units
             for (int i = 0; i < 8; i++) t[i] = (byte) (iv >>> (8 * i));
             t = k2.doFinal(t);
             for (int b = 0; b < sector; b += 16)

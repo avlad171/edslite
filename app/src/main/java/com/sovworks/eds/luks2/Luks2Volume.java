@@ -255,8 +255,9 @@ public final class Luks2Volume implements Closeable, Luks2Header.Source
                 int n = (int) Math.min(last - sec, maxSectors);
                 int bytes = n * S;
                 _src.readFully(_seg.offset + sec * S, tmp, 0, bytes);
-                // LUKS2 uses iv_large_sectors: IV counts in units of sector_size.
-                int r = Luks2Native.xtsDecrypt(_xts, tmp, 0, bytes, S, sec + _seg.ivTweak);
+                // dm-crypt plain64 as cryptsetup sets up LUKS2 (no iv_large_sectors): the IV counts
+                // 512-byte units even with 4096-byte sectors. Native code adds S/512 per sector.
+                int r = Luks2Native.xtsDecrypt(_xts, tmp, 0, bytes, S, sec * (S / 512) + _seg.ivTweak);
                 if (r != 0)
                     throw new IOException("decrypt failed (" + r + ")");
                 int skip = sec == first ? (int) (off - first * S) : 0;

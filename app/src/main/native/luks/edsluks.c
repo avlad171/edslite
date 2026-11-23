@@ -50,12 +50,14 @@ static void gf_mulx(uint8_t t[16])
 }
 
 /* Decrypts len bytes (multiple of sector_size) in place. IV of the first
- * sector is iv0 (plain64, little-endian), +1 per sector. */
+ * sector is iv0 (plain64, little-endian, in 512-byte units), +sector_size/512
+ * per sector: cryptsetup sets LUKS2 up without iv_large_sectors, so the IV
+ * counts 512-byte units even with 4096-byte sectors. */
 static int xts_decrypt(const xts_ctx *x, uint8_t *buf, size_t len, uint32_t sector_size, uint64_t iv0)
 {
-	if (sector_size < 16 || sector_size % 16 || len % sector_size)
+	if (sector_size < 512 || sector_size > 4096 || (sector_size & (sector_size - 1)) || len % sector_size)
 		return EINVAL;
-	for (size_t off = 0; off < len; off += sector_size, iv0++) {
+	for (size_t off = 0; off < len; off += sector_size, iv0 += sector_size / 512) {
 		uint8_t t[16] = {0};
 		for (int i = 0; i < 8; i++)
 			t[i] = (uint8_t)(iv0 >> (8 * i));

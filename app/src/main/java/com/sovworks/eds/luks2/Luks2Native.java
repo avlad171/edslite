@@ -22,7 +22,8 @@ final class Luks2Native
     /** @return opaque AES-XTS context, or 0 on bad key size. Caller wipes key. */
     static native long xtsNew(byte[] key);
     static native void xtsFree(long handle);
-    /** Decrypt in place, plain64 IV starting at iv0, +1 per sector. @return 0 or errno */
+    /** Decrypt in place, plain64 IV starting at iv0 (512-byte units), +sectorSize/512 per sector.
+     *  @return 0 or errno */
     static native int xtsDecrypt(long handle, byte[] buf, int off, int len, int sectorSize, long iv0);
 
     private static volatile boolean loaded;
