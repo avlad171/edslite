@@ -38,6 +38,7 @@
  * @brief More complex filesystem functions.
  */
 
+#include <stdlib.h>
 #include <ext4_config.h>
 #include <ext4_types.h>
 #include <ext4_misc.h>
@@ -1605,11 +1606,56 @@ int ext4_fs_get_inode_dblk_idx(struct ext4_inode_ref *inode_ref,
 						   false, support_unwritten);
 }
 
+static int ext4_fs_set_inode_data_block_index(struct ext4_inode_ref *inode_ref,
+				       ext4_lblk_t iblock, ext4_fsblk_t fblock);
+
 int ext4_fs_init_inode_dblk_idx(struct ext4_inode_ref *inode_ref,
 				ext4_lblk_t iblock, ext4_fsblk_t *fblock)
 {
-	return ext4_fs_get_inode_dblk_idx_internal(inode_ref, iblock, fblock,
-						   true, true);
+	int rc = ext4_fs_get_inode_dblk_idx_internal(inode_ref, iblock, fblock,
+						     true, true);
+	if (rc != EOK || *fblock != 0)
+		return rc;
+
+#if CONFIG_EXTENT_ENABLE && CONFIG_EXTENTS_ENABLE
+	if ((ext4_sb_feature_incom(&inode_ref->fs->sb, EXT4_FINCOM_EXTENTS)) &&
+	    (ext4_inode_has_flag(inode_ref->inode, EXT4_INODE_FLAG_EXTENTS)))
+		return rc;	/* extents allocate in the call above */
+#endif
+	if (ext4_inode_get_size(&inode_ref->fs->sb, inode_ref->inode) == 0)
+		return rc;	/* empty file: callers append instead */
+
+	/*
+	 * A hole in a block-mapped (ext2/ext3 style) file. The lookup reports
+	 * "no block" as block 0, and callers then wrote the data to physical
+	 * block 0 (boot sector / superblock) and lost it. Allocate and zero a
+	 * block for the hole instead, like the extent case does.
+	 */
+	struct ext4_fs *fs = inode_ref->fs;
+	ext4_fsblk_t goal, phys;
+	rc = ext4_fs_indirect_find_goal(inode_ref, &goal);
+	if (rc != EOK)
+		return rc;
+	rc = ext4_balloc_alloc_block(inode_ref, goal, &phys);
+	if (rc != EOK)
+		return rc;
+	rc = ext4_fs_set_inode_data_block_index(inode_ref, iblock, phys);
+	if (rc != EOK) {
+		ext4_balloc_free_block(inode_ref, phys);
+		return rc;
+	}
+	/* Zero it straight on the device, like the file data that is written to it next: a zeroed
+	 * copy in the block cache or journal would be written back over that data later. */
+	void *zeros = ext4_calloc(1, ext4_sb_get_block_size(&fs->sb));
+	if (!zeros)
+		return ENOMEM;
+	rc = ext4_blocks_set_direct(fs->bdev, zeros, phys, 1);
+	ext4_free(zeros);
+	if (rc != EOK)
+		return rc;
+	inode_ref->dirty = true;
+	*fblock = phys;
+	return EOK;
 }
 
 static int ext4_fs_set_inode_data_block_index(struct ext4_inode_ref *inode_ref,

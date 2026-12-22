@@ -4,6 +4,22 @@
    EXT4_FINCOM_CSUM_SEED to EXT4_SUPPORTED_FINCOM. Not upstream yet (the antimatter-studios
    fork has its own version, 33ea71a).
 
+4. ext4_path_check: a path component of exactly 255 bytes (the maximum) was reported as
+   "empty" (loop bound off by one) and every operation on it failed with ENOENT. Found by
+   misc/lwext4-fuse (stress test against the kernel's behaviour). Not upstream.
+
+5. ext4_extent_remove_space: if the first block to remove was not inside an extent (a hole,
+   e.g. truncating a sparse file to a size that is not mapped), it returned without removing
+   anything, so every extent after the hole stayed allocated past the new end of the file
+   (e2fsck: "end of extent exceeds allowed value", i_blocks and bitmap wrong). It now skips to
+   the next mapped block. Found by misc/lwext4-fuse (--guest guest-sparse.sh). Not upstream.
+
+6. ext4_fs_init_inode_dblk_idx: for block-mapped files (ext2/ext3, no extents) a hole was reported
+   as physical block 0 with success, so ext4_fwrite wrote the data to device block 0 (boot sector /
+   superblock area) and it was lost; a full-block write there overwrote the superblock copy until
+   unmount. It now allocates and zeroes a block for the hole. Found by misc/lwext4-fuse on
+   `mke2fs -t ext2` / `-t ext3` with kernel-made sparse files. Not upstream.
+
 Dropped when updating to b2d8fe0 (fixed upstream):
 2. ext4_fread read holes as physical block 0 (upstream #103, 440afdc).
 3. ext4_generic_open2 released the inode reference twice on I/O errors (upstream #156, 1ed85b4).

@@ -1752,6 +1752,8 @@ static bool ext4_ext_more_to_rm(struct ext4_extent_path *path, ext4_lblk_t to)
 	return true;
 }
 
+static ext4_lblk_t ext4_ext_next_allocated_block(struct ext4_extent_path *path);
+
 int ext4_extent_remove_space(struct ext4_inode_ref *inode_ref, ext4_lblk_t from,
 			     ext4_lblk_t to)
 {
@@ -1764,15 +1766,40 @@ int ext4_extent_remove_space(struct ext4_inode_ref *inode_ref, ext4_lblk_t from,
 	if (ret != EOK)
 		goto out;
 
-	if (!path[depth].extent) {
-		ret = EOK;
-		goto out;
+	/*
+	 * 'from' may lie in a hole (sparse file, or a truncate to a size that
+	 * is not mapped). The extents after the hole still have to go: skip
+	 * ahead to the next mapped block instead of giving up, which used to
+	 * leave them allocated past the new end of the file.
+	 */
+	while (path[depth].extent) {
+		ext4_lblk_t ee_first = to_le32(path[depth].extent->first_block);
+		ext4_lblk_t ee_len = ext4_ext_get_actual_len(path[depth].extent);
+		ext4_lblk_t next;
+
+		if (from >= ee_first && from - ee_first < ee_len)
+			break;
+
+		if (from < ee_first)
+			next = ee_first;
+		else
+			next = ext4_ext_next_allocated_block(path);
+
+		if (next == EXT_MAX_BLOCKS || next > to || next <= from) {
+			ret = EOK;
+			goto out;
+		}
+
+		from = next;
+		ext4_ext_drop_refs(inode_ref, path, 0);
+		ext4_free(path);
+		path = NULL;
+		ret = ext4_find_extent(inode_ref, from, &path, 0);
+		if (ret != EOK)
+			goto out;
 	}
 
-	bool in_range = IN_RANGE(from, to_le32(path[depth].extent->first_block),
-				 ext4_ext_get_actual_len(path[depth].extent));
-
-	if (!in_range) {
+	if (!path[depth].extent) {
 		ret = EOK;
 		goto out;
 	}

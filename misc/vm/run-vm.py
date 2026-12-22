@@ -67,6 +67,42 @@ def serve_once(body):
     return srv
 
 
+class AptCache(http.server.BaseHTTPRequestHandler):
+    """Caching proxy for the guest's apk repository: each file is downloaded from the Alpine mirror
+    once and kept in $EDS_VM_DIR/apk (packages are signed, apk verifies them whatever the transport).
+    APKINDEX files are refreshed after a week."""
+    def do_GET(self):
+        rel = self.path.lstrip("/").split("?")[0]
+        if ".." in rel or not re.match(r"^[A-Za-z0-9_./+-]+$", rel):
+            self.send_error(400); return
+        dst = os.path.join(CACHE, "apk", rel)
+        fresh = os.path.exists(dst) and (not rel.endswith("APKINDEX.tar.gz") or time.time() - os.path.getmtime(dst) < 7 * 86400)
+        if not fresh:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            url = f"https://dl-cdn.alpinelinux.org/alpine/v{ALPINE.rsplit('.', 1)[0]}/{rel}"
+            try:
+                print(f"[vm] fetching {url}", file=sys.stderr, flush=True)
+                tmp = dst + ".part"
+                urllib.request.urlretrieve(url, tmp)
+                os.rename(tmp, dst)
+            except Exception as e:
+                self.send_error(502, str(e)[:100]); return
+        size = os.path.getsize(dst)
+        self.send_response(200)
+        self.send_header("Content-Length", str(size))
+        self.end_headers()
+        with open(dst, "rb") as f:
+            shutil.copyfileobj(f, self.wfile)
+    def log_message(self, *a):
+        pass
+
+
+def serve_apk():
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), AptCache)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("script")
@@ -79,6 +115,8 @@ def main():
     iso = ensure_boot_files()
     srv = serve_once((GUEST_PRELUDE + open(a.script).read()).encode())
     port = srv.server_address[1]
+    apk = serve_apk()
+    repo = f"http://10.0.2.2:{apk.server_address[1]}/main"
 
     accel = ["-accel", "hvf", "-cpu", "host"] if sys.platform == "darwin" else ["-accel", "kvm", "-cpu", "host"]
     cmd = ["qemu-system-x86_64", *accel, "-m", str(a.mem), "-smp", "2", "-no-reboot",
@@ -131,7 +169,7 @@ def main():
     time.sleep(0.5)
     pos = len(buf)
     setup = (f"stty -echo; exec 2>&1; ip link set eth0 up; udhcpc -q -i eth0 >/dev/null 2>&1; "
-             f"echo {REPO} > /etc/apk/repositories; apk add -q {PKGS} >/dev/null && echo @@READY || echo @@NOPKG\n")
+             f"echo {repo} > /etc/apk/repositories; apk add -q {PKGS} >/dev/null && echo @@READY || echo @@NOPKG\n")
     send(setup)
     m = wait_for(rb"@@(READY|NOPKG)", pos)
     if not m or m.group(1) != b"READY":
