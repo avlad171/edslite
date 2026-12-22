@@ -51,6 +51,7 @@ struct edsext4_vol {
 	char dev_name[MP_LEN];
 	char mp[MP_LEN];
 };
+	unsigned long io_errors;   /* failed device reads (lwext4 hides some, see edsext4_list2) */
 
 struct edsext4_file {
 	edsext4_vol *v;
@@ -72,8 +73,12 @@ static int bd_bread(struct ext4_blockdev *bdev, void *buf, uint64_t blk_id, uint
 		return EIO;
 	uint64_t off = blk_id * PH_BSIZE;
 	size_t len = (size_t)blk_cnt * PH_BSIZE;
-	if (!v->jmap.n)
-		return v->rd(v->ctx, off, buf, len);
+	if (!v->jmap.n) {
+		int r = v->rd(v->ctx, off, buf, len);
+		if (r)
+			v->io_errors++;
+		return r;
+	}
 	/* Overlay: blocks in the replay map come from the journal, runs of others straight from disk. */
 	uint8_t *out = buf;
 	uint32_t B = v->jmap.block_size;
@@ -83,7 +88,8 @@ static int bd_bread(struct ext4_blockdev *bdev, void *buf, uint64_t blk_id, uint
 		int r;
 		if (edsj_find(&v->jmap, fb)) {
 			r = edsj_read_block(&v->jg, &v->jmap, fb, v->jtmp);
-			if (r < 0)
+			if (r < 0) {
+				v->io_errors++;
 				return -r;
 			memcpy(out, v->jtmp + in, chunk);
 		} else {
@@ -93,7 +99,8 @@ static int bd_bread(struct ext4_blockdev *bdev, void *buf, uint64_t blk_id, uint
 				nfb++;
 			}
 			r = v->rd(v->ctx, off, out, chunk);
-			if (r)
+			if (r) {
+				v->io_errors++;
 				return r;
 		}
 		off += chunk;
@@ -509,7 +516,10 @@ int edsext4_list2(edsext4_vol *v, const char *path, int flags, edsext4_dirent_cb
 		pthread_mutex_unlock(&g_lock);
 		return r;
 	}
-	/* Pass 1: names and inode numbers (no other lookups while the directory is open). */
+	/* Pass 1: names and inode numbers (no other lookups while the directory is open).
+	 * ext4_dir_entry_next() returns NULL both at the end and when a read fails: without the
+	 * error count a failing drive would show a partial or empty directory. */
+	unsigned long io0 = v->io_errors;
 	const ext4_direntry *de;
 	while ((de = ext4_dir_entry_next(&d)) != NULL) {
 		size_t nl = de->name_length;
@@ -643,3 +653,5 @@ int edsext4_space(edsext4_vol *v, uint64_t *total, uint64_t *free_bytes)
 	}
 	return r;
 }
+	if (r == EOK && v->io_errors != io0)
+		r = EIO;
