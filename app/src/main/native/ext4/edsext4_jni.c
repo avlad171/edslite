@@ -71,7 +71,8 @@ JNIEXPORT jint JNICALL JFN(getVersion)(JNIEnv *env, jclass cls)
 	return 1;
 }
 
-/* Returns handle (>0) or -errno. */
+/* Returns a handle or -errno. A handle may be negative as a jlong (tagged pointers on arm64
+ * Android 11+): Java tells them apart with Ext4Native.isError. */
 JNIEXPORT jlong JNICALL JFN(mount)(JNIEnv *env, jclass cls, jobject io, jlong size)
 {
 	(void)cls;
@@ -219,7 +220,7 @@ JNIEXPORT jint JNICALL JFN(listStat)(JNIEnv *env, jclass cls, jlong h, jstring p
 	return r;
 }
 
-/* Returns file handle (>0) or -errno. */
+/* Returns a file handle or -errno (see mount). */
 JNIEXPORT jlong JNICALL JFN(open)(JNIEnv *env, jclass cls, jlong h, jstring path)
 {
 	(void)cls;

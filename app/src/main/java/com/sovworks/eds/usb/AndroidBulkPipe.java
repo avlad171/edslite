@@ -139,15 +139,27 @@ public final class AndroidBulkPipe implements BulkPipe
             conn.close();
             throw new IOException("can't claim the USB mass-storage interface");
         }
-        // Select the BOT alternate setting explicitly (SET_INTERFACE). The kernel may have
-        // been using UAS on another alternate setting of the same interface.
-        if (!conn.setInterface(c.iface))
+        // Select the BOT alternate setting explicitly (SET_INTERFACE) if there are several: the
+        // kernel may have been using UAS on another one. With a single setting there is nothing to
+        // select, and the request does harm: some sticks don't reset their data toggles on it while
+        // the host does, so they drop the first commands as duplicates (no CSW, 30 s timeouts).
+        // Linux's usb-storage doesn't send it to such devices either.
+        if (hasAlternateSettings(c.device, c.iface) && !conn.setInterface(c.iface))
         {
             conn.releaseInterface(c.iface);
             conn.close();
             throw new IOException("can't select the Bulk-Only alternate setting");
         }
         return new AndroidBulkPipe(um, c, conn);
+    }
+
+    private static boolean hasAlternateSettings(UsbDevice d, UsbInterface iface)
+    {
+        int n = 0;
+        for (int k = 0; k < d.getInterfaceCount(); k++)
+            if (d.getInterface(k).getId() == iface.getId())
+                n++;
+        return n > 1;
     }
 
     private final UsbManager um;

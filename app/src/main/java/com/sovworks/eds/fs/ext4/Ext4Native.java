@@ -14,8 +14,18 @@ final class Ext4Native
         return LOADED;
     }
 
+    /**
+     * True if a value returned by mount / open is an error (0 or -errno) and not a handle. Handles
+     * are native pointers and may be negative: Android 11+ tags arm64 heap pointers with 0xb4 in
+     * the top byte. Errors are in -4095..0, where no pointer can be.
+     */
+    static boolean isError(long handle)
+    {
+        return handle <= 0 && handle >= -4095;
+    }
+
     static native int getVersion();
-    /** @return volume handle (&gt;0) or -errno */
+    /** @return volume handle, or -errno: test with {@link #isError}, not by sign */
     static native long mount(RandomAccessIO io, long size);
     static native void umount(long vol);
     /** out = {type, size, mtimeSeconds}; @return 0 or errno */
@@ -24,7 +34,7 @@ final class Ext4Native
     static native int list(long vol, String path, Collection<byte[]> names);
     /** Like list, plus {type, size, mtimeSeconds} per name (one inode read each, no lookups). */
     static native int listStat(long vol, String path, Collection<byte[]> names, Collection<long[]> stats);
-    /** @return file handle (&gt;0) or -errno */
+    /** @return file handle, or -errno: test with {@link #isError}, not by sign */
     static native long open(long vol, String path);
     /** @return bytes read, 0 at EOF, or -errno */
     static native int pread(long file, long pos, byte[] buf, int off, int len);

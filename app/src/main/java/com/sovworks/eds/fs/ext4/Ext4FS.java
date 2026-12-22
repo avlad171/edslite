@@ -70,7 +70,7 @@ public class Ext4FS implements FileSystem
             throw new IOException("ext4 native module is not available");
         _image = image;
         long h = Ext4Native.mount(image, image.length());
-        if (h <= 0)
+        if (Ext4Native.isError(h))
             throw new IOException(describe("Failed mounting ext4 volume", (int) -h));
         _vol = h;
     }
@@ -315,7 +315,7 @@ public class Ext4FS implements FileSystem
             Ext4FS fs = _path.getFileSystem();
             return fs.withVol(v -> {
                 long h = Ext4Native.open(v, _path.getPathString());
-                if (h <= 0)
+                if (Ext4Native.isError(h))
                     throw new IOException(describe("open failed for " + _path.getPathString(), (int) -h));
                 Ext4RandomAccessIO io = new Ext4RandomAccessIO(fs, h);
                 fs._openFiles.add(io);
