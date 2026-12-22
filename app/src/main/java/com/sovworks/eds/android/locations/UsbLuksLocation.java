@@ -12,6 +12,7 @@ import android.os.Looper;
 import android.widget.Toast;
 
 import androidx.core.content.ContextCompat;
+import androidx.core.content.IntentCompat;
 
 import com.sovworks.eds.android.Logger;
 import com.sovworks.eds.android.errors.UserException;
@@ -333,7 +334,7 @@ public class UsbLuksLocation extends EDSLocationBase
             @Override
             public void onReceive(Context c, Intent intent)
             {
-                UsbDevice d = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice.class);
+                UsbDevice d = IntentCompat.getParcelableExtra(intent, UsbManager.EXTRA_DEVICE, UsbDevice.class);
                 if (d == null || !deviceName.equals(d.getDeviceName()))
                     return;
                 final String title = getTitle();

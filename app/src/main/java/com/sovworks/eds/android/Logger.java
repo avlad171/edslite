@@ -27,6 +27,8 @@ public class Logger implements UncaughtExceptionHandler
 	}
 
 	private static Logger l;
+	/** Android's own handler (reports the crash and ends the process). */
+	private static UncaughtExceptionHandler _systemHandler;
 	private static boolean _disableLog = false;
 	private static final Object _syncObject = new Object();
 	
@@ -34,6 +36,8 @@ public class Logger implements UncaughtExceptionHandler
 	{
 		if(_disableLog)
 			return;
+		if(Logger.l == null)
+			_systemHandler = Thread.getDefaultUncaughtExceptionHandler();
 		Logger.l = new Logger();
         Thread t = Looper.getMainLooper().getThread();
         t.setUncaughtExceptionHandler(Logger.l);
@@ -44,7 +48,7 @@ public class Logger implements UncaughtExceptionHandler
 	{
         Thread t = Looper.getMainLooper().getThread();
         t.setUncaughtExceptionHandler(null);
-        Thread.setDefaultUncaughtExceptionHandler(null);
+        Thread.setDefaultUncaughtExceptionHandler(_systemHandler);
         Logger.l = null;
 	}
 	
@@ -110,7 +114,16 @@ public class Logger implements UncaughtExceptionHandler
 	public void uncaughtException(Thread thread, Throwable ex)
 	{
 		if(!Logger._disableLog)
-			Log.e(TAG, "Uncaught main thread exception" ,ex);
+			Log.e(TAG, "Uncaught exception in thread " + thread.getName(), ex);
+		if(thread == Looper.getMainLooper().getThread())
+		{
+			// The main loop is gone: end the process. Otherwise the app hangs ("not responding")
+			// with its volumes open and their keys still in memory.
+			if(_systemHandler != null)
+				_systemHandler.uncaughtException(thread, ex);
+			android.os.Process.killProcess(android.os.Process.myPid());
+			System.exit(10);
+		}
 		thread.getThreadGroup().destroy();
 	}
 

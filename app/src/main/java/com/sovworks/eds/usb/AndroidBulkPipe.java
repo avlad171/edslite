@@ -139,27 +139,15 @@ public final class AndroidBulkPipe implements BulkPipe
             conn.close();
             throw new IOException("can't claim the USB mass-storage interface");
         }
-        // Select the BOT alternate setting explicitly (SET_INTERFACE) if there are several: the
-        // kernel may have been using UAS on another one. With a single setting there is nothing to
-        // select, and the request does harm: some sticks don't reset their data toggles on it while
-        // the host does, so they drop the first commands as duplicates (no CSW, 30 s timeouts).
-        // Linux's usb-storage doesn't send it to such devices either.
-        if (hasAlternateSettings(c.device, c.iface) && !conn.setInterface(c.iface))
+        // Select the BOT alternate setting: the kernel may have been using UAS on another one.
+        // Needed with a single setting too, see syncToggles().
+        AndroidBulkPipe p = new AndroidBulkPipe(um, c, conn);
+        if (!p.syncToggles())
         {
-            conn.releaseInterface(c.iface);
-            conn.close();
+            p.close();
             throw new IOException("can't select the Bulk-Only alternate setting");
         }
-        return new AndroidBulkPipe(um, c, conn);
-    }
-
-    private static boolean hasAlternateSettings(UsbDevice d, UsbInterface iface)
-    {
-        int n = 0;
-        for (int k = 0; k < d.getInterfaceCount(); k++)
-            if (d.getInterface(k).getId() == iface.getId())
-                n++;
-        return n > 1;
+        return p;
     }
 
     private final UsbManager um;
@@ -201,7 +189,24 @@ public final class AndroidBulkPipe implements BulkPipe
     public boolean massStorageReset()
     {
         // bmRequestType 0x21 (host->device, class, interface), bRequest 0xFF
-        return conn.controlTransfer(0x21, 0xFF, 0, c.iface.getId(), null, 0, 2000) >= 0;
+        boolean ok = conn.controlTransfer(0x21, 0xFF, 0, c.iface.getId(), null, 0, 2000) >= 0;
+        return syncToggles() && ok;
+    }
+
+    /**
+     * Sets the data toggles of both bulk endpoints to 0 on both sides. If they differ, the device
+     * acknowledges a command but drops it as a repeated packet, and no CSW ever comes.
+     * SET_INTERFACE resets the host's toggles, but some sticks (8644:800b) keep theirs;
+     * CLEAR_FEATURE(ENDPOINT_HALT) as a plain control transfer resets only the device's. So: both,
+     * always, as the previous user of the drive (kernel or an earlier open) leaves any state.
+     */
+    private boolean syncToggles()
+    {
+        boolean ok = conn.setInterface(c.iface);
+        // Drives needn't accept these when not halted; if one matters, the first command tells.
+        clearHalt(true);
+        clearHalt(false);
+        return ok;
     }
 
     @Override
