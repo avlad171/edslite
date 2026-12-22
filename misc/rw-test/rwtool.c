@@ -5,9 +5,19 @@
  *   rwtool [opts] jinfo <img>        journal replay statistics
  *   rwtool xtscheck <img> <key> <meta>   decrypt + re-encrypt every data sector, compare with disk
  *
+ *   rwtool [opts] recover <img>      check + replay the journal into the image (edsext4_recover)
+ *   rwtool cuttest <img> <manifest> <1|2|3|err>   recover, interrupted at a sample of the writes and
+ *                                     at each of the last 8 steps (power cut with random outcome 1-3,
+ *                                     or I/O error); then the volume must read like <manifest>, and a
+ *                                     second recover must give the same image as an uninterrupted one
+ *   rwtool ioerrtest <img> [i n]      list the volume, once per read with all reads from there on
+ *                                     failing: no crash, and always an error
+ *
  * opts: --luks <keyfile> <metafile>  image is LUKS2 (raw volume key + "offset= sector=" from the VM)
  *       --skip-journal               don't replay the journal
  * Env: EDSEXT4_FAIL_AFTER=n  reads after the first n fail with EIO (fault injection).
+ * A power cut (cuttest): the drive has a volatile cache; of the 4 KiB pages written since the last
+ * flush a random subset reaches the image, and nothing after that does.
  */
 #include "edsext4_core.h"
 #include "edsluks_xts.h"
@@ -67,17 +77,22 @@ static void sha_hex(sha256 *s, char out[65])
 }
 
 /* ---- volume I/O: plain image, or LUKS2 data segment through XTS */
-typedef struct { int fd; luks_xts *x; uint64_t off; uint32_t sector; uint64_t size; } dev_t_;
+typedef struct { int fd; luks_xts *x; uint64_t off; uint32_t sector; uint64_t size; uint8_t *mem; /* image in memory */ } dev_t_;
 static long g_reads, g_fail_after = -1;
+static int g_dead; /* after the power cut */
 
 static int dev_read(void *ctx, uint64_t off, void *buf, size_t len)
 {
 	dev_t_ *d = ctx;
-	if (g_fail_after >= 0 && g_reads >= g_fail_after)
+	if (g_dead || (g_fail_after >= 0 && g_reads >= g_fail_after))
 		return EIO;
 	g_reads++;
 	if (off > d->size || len > d->size - off)
 		return EIO;
+	if (d->mem) {
+		memcpy(buf, d->mem + off, len);
+		return 0;
+	}
 	if (!d->x)
 		return pread(d->fd, buf, len, (off_t)off) == (ssize_t)len ? 0 : EIO;
 	/* sector-aligned bounce */
@@ -92,6 +107,77 @@ static int dev_read(void *ctx, uint64_t off, void *buf, size_t len)
 	return r;
 }
 
+/* ---- writes, through a simulated volatile drive cache (list of page pieces since the last flush) */
+typedef struct { uint64_t off; size_t len; uint8_t *data; } piece;
+static piece *PC; static size_t PN, PCAP;
+static long g_wops, g_wfail_after = -1, g_crash_at = -1;
+static uint64_t g_rng = 1;
+static uint32_t rnd(void) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17; return (uint32_t)(g_rng >> 16); }
+
+static void to_image(dev_t_ *d, const piece *p)
+{
+	if (d->mem) {
+		memcpy(d->mem + p->off, p->data, p->len);
+		return;
+	}
+	if (!d->x) {
+		if (pwrite(d->fd, p->data, p->len, (off_t)p->off) != (ssize_t)p->len) { perror("pwrite"); exit(2); }
+		return;
+	}
+	uint64_t s0 = p->off / d->sector, s1 = (p->off + p->len + d->sector - 1) / d->sector;
+	size_t n = (size_t)(s1 - s0) * d->sector;
+	uint8_t *t = malloc(n); off_t at = (off_t)(d->off + s0 * d->sector);
+	if (pread(d->fd, t, n, at) != (ssize_t)n || luks_xts_decrypt(d->x, t, n, d->sector, s0 * (d->sector / 512))) exit(2);
+	memcpy(t + (p->off - s0 * d->sector), p->data, p->len);
+	if (luks_xts_encrypt(d->x, t, n, d->sector, s0 * (d->sector / 512)) || pwrite(d->fd, t, n, at) != (ssize_t)n) exit(2);
+	free(t);
+}
+static void drain(dev_t_ *d, int crash)
+{
+	for (size_t i = 0; i < PN; i++) {
+		if (!crash || (rnd() & 1)) to_image(d, &PC[i]);
+		free(PC[i].data);
+	}
+	PN = 0;
+	if (crash) g_dead = 1;
+}
+static int wop(dev_t_ *d)
+{
+	if (g_dead) return EIO;
+	if (g_crash_at >= 0 && g_wops >= g_crash_at) { drain(d, 1); return EIO; }
+	if (g_wfail_after >= 0 && g_wops >= g_wfail_after) return EIO;
+	g_wops++;
+	return 0;
+}
+static int dev_write(void *ctx, uint64_t off, const void *buf, size_t len)
+{
+	dev_t_ *d = ctx; const uint8_t *b = buf;
+	if (off > d->size || len > d->size - off) { fprintf(stderr, "WRITE OUTSIDE DEVICE\n"); exit(4); }
+	while (len) {
+		size_t n = 4096 - (size_t)(off % 4096); if (n > len) n = len;
+		if (PN == PCAP) { PCAP = PCAP ? PCAP * 2 : 64; PC = realloc(PC, PCAP * sizeof *PC); }
+		PC[PN].off = off; PC[PN].len = n; PC[PN].data = malloc(n); memcpy(PC[PN++].data, b, n);
+		off += n; b += n; len -= n;
+	}
+	return wop(d);
+}
+static int dev_flush(void *ctx)
+{
+	int r = wop(ctx);
+	if (!r) drain(ctx, 0);
+	return r;
+}
+/* Reads see the drive's cache. */
+static int dev_read_c(void *ctx, uint64_t off, void *buf, size_t len)
+{
+	int r = dev_read(ctx, off, buf, len);
+	for (size_t i = 0; !r && i < PN; i++) {
+		uint64_t a = PC[i].off > off ? PC[i].off : off, e1 = PC[i].off + PC[i].len, e2 = off + len, e = e1 < e2 ? e1 : e2;
+		if (a < e) memcpy((uint8_t *)buf + (a - off), PC[i].data + (a - PC[i].off), (size_t)(e - a));
+	}
+	return r;
+}
+
 static void load_luks(dev_t_ *d, const char *keyf, const char *metaf)
 {
 	uint8_t key[64]; FILE *f = fopen(keyf, "rb"); size_t kl = f ? fread(key, 1, sizeof key, f) : 0; if (f) fclose(f);
@@ -103,9 +189,9 @@ static void load_luks(dev_t_ *d, const char *keyf, const char *metaf)
 	d->off = off; d->sector = sec;
 }
 
-static void open_dev(dev_t_ *d, const char *img)
+static void open_dev(dev_t_ *d, const char *img, int rw)
 {
-	d->fd = open(img, O_RDONLY);
+	d->fd = open(img, rw ? O_RDWR : O_RDONLY);
 	if (d->fd < 0) { perror(img); exit(2); }
 	struct stat st; fstat(d->fd, &st);
 	d->size = (uint64_t)st.st_size - d->off;
@@ -173,7 +259,7 @@ static int walk(const char *path, const char *mpath)
 
 static int xtscheck(const char *img, const char *keyf, const char *metaf)
 {
-	dev_t_ d = {0}; load_luks(&d, keyf, metaf); open_dev(&d, img);
+	dev_t_ d = {0}; load_luks(&d, keyf, metaf); open_dev(&d, img, 0);
 	size_t chunk = 1 << 20; uint8_t *c = malloc(chunk), *p = malloc(chunk);
 	uint64_t total = d.size, done = 0, nz = 0;
 	while (done < total) {
@@ -191,6 +277,82 @@ static int xtscheck(const char *img, const char *keyf, const char *metaf)
 	return 0;
 }
 
+/* ---- in-process loops (one process start per run would take most of the time) */
+static int recover_mem(dev_t_ *d, edsext4_recovery *res)
+{
+	g_wops = 0; g_dead = 0;
+	int r = edsext4_recover(dev_read_c, dev_write, dev_flush, d, d->size, res);
+	if (!r && PN) { printf("UNFLUSHED WRITES LEFT\n"); exit(4); }
+	while (PN) free(PC[--PN].data);
+	return r;
+}
+/* Mounts and walks; the sorted manifest is left in ML. Returns 0 or an error. */
+static int walk_mem(dev_t_ *d)
+{
+	int r = 0;
+	for (size_t k = 0; k < MN; k++) { free(ML[k].path); free(ML[k].line); }
+	MN = 0;
+	V = edsext4_mount2(dev_read, d, d->size, 0, &r);
+	if (!V) return r ? r : EIO;
+	walk_depth = 0; r = walk("", "."); edsext4_umount(V);
+	qsort(ML, MN, sizeof *ML, mcmp);
+	return r;
+}
+static int same_manifest(const char *want)
+{
+	for (size_t k = 0; k < MN; k++) {
+		size_t n = strlen(ML[k].line);
+		if (strncmp(want, ML[k].line, n) || want[n] != '\n') return 0;
+		want += n + 1;
+	}
+	return *want == 0;
+}
+static uint8_t *slurp(const char *f, size_t *n)
+{
+	int fd = open(f, O_RDONLY); struct stat st;
+	if (fd < 0 || fstat(fd, &st)) { perror(f); exit(2); }
+	uint8_t *b = malloc((size_t)st.st_size + 1); size_t got = 0;
+	while (got < (size_t)st.st_size) { ssize_t k = read(fd, b + got, (size_t)st.st_size - got); if (k <= 0) { perror(f); exit(2); } got += (size_t)k; }
+	close(fd); b[got] = 0; *n = got;
+	return b;
+}
+static int cuttest(const char *img, const char *manifest, const char *mode)
+{
+	dev_t_ d = {0}; edsext4_recovery res; size_t n, mn; int err = !strcmp(mode, "err");
+	uint8_t *orig = slurp(img, &n); char *man = (char *)slurp(manifest, &mn);
+	uint8_t *want = malloc(n); memcpy(want, orig, n);
+	d.size = n; d.mem = want; g_max_read = n;
+	if (recover_mem(&d, &res) || !res.recovered) { printf("plain recover failed\n"); return 1; }
+	long S = g_wops, step = S / 25 + 1, runs = 0, wrong = 0;
+	d.mem = malloc(n);
+	for (long i = 0; i < S; i++) {
+		if (i % step && i < S - 8) continue;
+		memcpy(d.mem, orig, n); runs++;
+		g_rng = (uint64_t)(i * 7 + atoi(mode)) * 0x9E3779B97F4A7C15ull | 1;
+		if (err) g_wfail_after = i; else g_crash_at = i;
+		int r1 = recover_mem(&d, &res);
+		g_wfail_after = g_crash_at = -1; g_dead = 0;
+		int r2 = walk_mem(&d), same = !r2 && same_manifest(man);
+		int r3 = recover_mem(&d, &res), eq = !r3 && !memcmp(d.mem, want, n);
+		if (r1 != EIO || !same || !eq) { if (++wrong <= 3) printf("  cut at %ld: rc=%d walk=%d manifest=%d again=%d identical=%d\n", i, r1, r2, same, r3, eq); }
+	}
+	printf("%ld interruptions over %ld steps, %ld wrong\n", runs, S, wrong);
+	return wrong || !runs;
+}
+static int ioerrtest(const char *img, long part, long parts)
+{
+	dev_t_ d = {0}; size_t n; d.mem = slurp(img, &n); d.size = n; g_max_read = n;
+	if (walk_mem(&d)) { printf("plain walk failed\n"); return 1; }
+	size_t want = MN;
+	long R = g_reads, runs = 0, quiet = 0;
+	for (long k = part; k < R; k += parts) {
+		g_reads = 0; g_fail_after = k; runs++;
+		if (!walk_mem(&d)) { if (++quiet <= 5) printf("  read %ld of %ld failed: no error, %zu of %zu entries\n", k, R, MN, want); }
+	}
+	printf("%ld runs over %ld reads, no crashes, %ld without an error\n", runs, R, quiet);
+	return quiet != 0; /* a failed read must be reported */
+}
+
 int main(int argc, char **argv)
 {
 	dev_t_ d = {0}; int flags = 0; int i = 1;
@@ -202,8 +364,21 @@ int main(int argc, char **argv)
 	}
 	if (i + 1 >= argc) { fprintf(stderr, "usage: see source\n"); return 2; }
 	const char *cmd = argv[i], *img = argv[i + 1];
+	if (!strcmp(cmd, "cuttest")) return i + 3 < argc ? cuttest(img, argv[i + 2], argv[i + 3]) : 2;
+	if (!strcmp(cmd, "ioerrtest")) return i + 3 < argc ? ioerrtest(img, atol(argv[i + 2]), atol(argv[i + 3])) : ioerrtest(img, 0, 1);
 	if (!strcmp(cmd, "xtscheck")) return i + 3 < argc ? xtscheck(img, argv[i + 2], argv[i + 3]) : 2;
-	open_dev(&d, img);
+	open_dev(&d, img, !strcmp(cmd, "recover"));
+	if (!strcmp(cmd, "recover")) {
+		edsext4_recovery res;
+		int rr = edsext4_recover(dev_read_c, dev_write, dev_flush, &d, d.size, &res);
+		if (rr) while (PN) free(PC[--PN].data); /* unflushed: lost */
+		else if (PN) { fprintf(stderr, "UNFLUSHED WRITES LEFT\n"); return 4; }
+		free(PC);
+		printf("result=%d refusal=%d features=%#x/%#x/%#x recovered=%d transactions=%u blocks=%" PRIu64 " ops=%ld\n", rr, res.refusal,
+		       res.refused_compat, res.refused_incompat, res.refused_ro_compat, res.recovered, res.journal.transactions, res.journal.blocks, g_wops);
+		if (d.x) luks_xts_free(d.x);
+		return rr ? 1 : 0;
+	}
 	g_max_read = d.size;
 	int err; V = edsext4_mount2(dev_read, &d, d.size, flags, &err);
 	if (!V) { printf("ERR mount %d\n", err); fprintf(stderr, "reads=%ld\n", g_reads); return 1; }

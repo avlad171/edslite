@@ -45,6 +45,10 @@ typedef struct {
 	uint32_t transactions, revoked, log_blocks_scanned;
 	/* for edsj_mark_empty */
 	uint64_t jsb_block;            /* device block of the journal superblock */
+	int active;                    /* s_start != 0: the log is not marked empty */
+	int failed_commit;             /* the log ends in a commit block with a bad checksum: Linux refuses
+	                                * to mount such a volume read-write (e2fsck needed) */
+	uint32_t jerrno;               /* s_errno: the kernel aborted this journal after an error */
 } edsj_map;
 
 /* Journal geometry, from the ext4 superblock and the journal inode. */

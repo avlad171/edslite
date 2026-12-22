@@ -10,6 +10,8 @@
  *    with EROFS, so no code path in lwext4 can modify the volume.
  *  - lwext4 keeps global state (device + mount-point tables), so every call
  *    into it is serialized by one process-wide mutex.
+ *  - The only code that writes is edsext4_recover() (journal replay before a read-write mount),
+ *    through its own callback; mounts from this file stay read-only.
  *  - The volume contents are attacker-controlled input (someone can hand you
  *    a crafted container). lwext4 has not been fuzzed by us; see
  *    misc/ext4-fuzz for the harness. Treat untrusted containers accordingly.
@@ -28,6 +30,7 @@
 #include "ext4_fs.h"
 #include "ext4_inode.h"
 #include "ext4_super.h"
+#include "ext4_crc32.h"
 #include "edsext4_journal.h"
 
 #define PH_BSIZE 512
@@ -48,10 +51,10 @@ struct edsext4_vol {
 	uint64_t *jblocks;
 	uint8_t *jtmp;
 	edsext4_journal_info ji;
+	unsigned long io_errors;   /* failed device reads (lwext4 hides some, see edsext4_list2) */
 	char dev_name[MP_LEN];
 	char mp[MP_LEN];
 };
-	unsigned long io_errors;   /* failed device reads (lwext4 hides some, see edsext4_list2) */
 
 struct edsext4_file {
 	edsext4_vol *v;
@@ -91,6 +94,7 @@ static int bd_bread(struct ext4_blockdev *bdev, void *buf, uint64_t blk_id, uint
 			if (r < 0) {
 				v->io_errors++;
 				return -r;
+			}
 			memcpy(out, v->jtmp + in, chunk);
 		} else {
 			uint64_t nfb = fb + 1;
@@ -102,6 +106,7 @@ static int bd_bread(struct ext4_blockdev *bdev, void *buf, uint64_t blk_id, uint
 			if (r) {
 				v->io_errors++;
 				return r;
+			}
 		}
 		off += chunk;
 		out += chunk;
@@ -422,6 +427,187 @@ void edsext4_get_journal_info(edsext4_vol *v, edsext4_journal_info *ji)
 	*ji = v->ji;
 }
 
+/* ---- preparing for writes (journal replay to the device) ---- */
+
+#define COMPAT_ORPHAN_FILE 0x1000u         /* not in lwext4's headers */
+#define RO_COMPAT_ORPHAN_PRESENT 0x10000u
+#define SB_ORPHAN_FILE_INUM 0x280          /* s_orphan_file_inum */
+#define ORPHAN_BLOCK_MAGIC 0x0b10ca04u
+#define MAX_ORPHAN_FILE_BLOCKS 8192
+#define SB_STATE_VALID 1
+#define SB_STATE_ERROR 2
+
+#define RW_COMPAT (EXT4_FCOM_HAS_JOURNAL | EXT4_FCOM_EXT_ATTR | EXT4_FCOM_RESIZE_INODE | \
+		   EXT4_FCOM_DIR_INDEX | COMPAT_ORPHAN_FILE)
+#define RW_INCOMPAT (EXT4_FINCOM_FILETYPE | EXT4_FINCOM_EXTENTS | EXT4_FINCOM_FLEX_BG | \
+		     EXT4_FINCOM_64BIT | EXT4_FINCOM_CSUM_SEED | EXT4_FINCOM_RECOVER)
+#define RW_RO_COMPAT (EXT4_FRO_COM_SPARSE_SUPER | EXT4_FRO_COM_LARGE_FILE | EXT4_FRO_COM_HUGE_FILE | \
+		      EXT4_FRO_COM_GDT_CSUM | EXT4_FRO_COM_DIR_NLINK | EXT4_FRO_COM_EXTRA_ISIZE | \
+		      EXT4_FRO_COM_METADATA_CSUM | RO_COMPAT_ORPHAN_PRESENT)
+
+static uint32_t rd_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static void wr_le32(uint8_t *p, uint32_t x)
+{
+	p[0] = (uint8_t)x; p[1] = (uint8_t)(x >> 8); p[2] = (uint8_t)(x >> 16); p[3] = (uint8_t)(x >> 24);
+}
+
+/* EOK and *empty = whether the orphan file lists no inodes. Caller holds g_lock, v mounted. */
+static int orphan_file_empty(edsext4_vol *v, struct ext4_fs *fs, int *empty)
+{
+	struct ext4_sblock *sb = &fs->sb;
+	uint32_t ino = rd_le32((const uint8_t *)sb + SB_ORPHAN_FILE_INUM);
+	uint32_t bs = ext4_sb_get_block_size(sb);
+	int csum = ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM);
+	struct ext4_inode_ref ref;
+	*empty = 0;
+	if (ino == 0 || ino > ext4_get32(sb, inodes_count))
+		return EUCLEAN;
+	int r = ext4_fs_get_inode_ref(fs, ino, &ref);
+	if (r != EOK)
+		return r;
+	uint64_t n = ext4_inode_get_size(sb, ref.inode) / bs;
+	uint8_t *buf = malloc(bs);
+	if (!buf)
+		r = ENOMEM;
+	else if (n == 0 || n > MAX_ORPHAN_FILE_BLOCKS)
+		r = EUCLEAN;
+	uint8_t le[8];
+	wr_le32(le, ino);
+	uint32_t seed = ext4_crc32c(ext4_sb_csum_seed(sb), le, 4);
+	wr_le32(le, ext4_inode_get_generation(ref.inode));
+	seed = ext4_crc32c(seed, le, 4);
+	int used = 0;
+	for (uint64_t i = 0; i < n && r == EOK; i++) {
+		ext4_fsblk_t fb = 0;
+		r = ext4_fs_get_inode_dblk_idx(&ref, (ext4_lblk_t)i, &fb, false);
+		if (r == EOK && (fb == 0 || fb >= ext4_sb_get_blocks_cnt(sb)))
+			r = EUCLEAN;
+		if (r == EOK) /* through the overlay: the contents after the replay */
+			r = bd_bread(&v->bd, buf, fb * (bs / PH_BSIZE), bs / PH_BSIZE);
+		if (r != EOK)
+			break;
+		if (rd_le32(buf + bs - 8) != ORPHAN_BLOCK_MAGIC) {
+			r = EUCLEAN;
+			break;
+		}
+		if (csum) {
+			wr_le32(le, (uint32_t)fb);
+			wr_le32(le + 4, (uint32_t)(fb >> 32));
+			uint32_t c = ext4_crc32c(seed, le, 8);
+			if (ext4_crc32c(c, buf, bs - 8) != rd_le32(buf + bs - 4)) {
+				r = EUCLEAN;
+				break;
+			}
+		}
+		for (uint32_t o = 0; o < bs - 8 && !used; o++)
+			used = buf[o] != 0;
+	}
+	free(buf);
+	ext4_fs_put_inode_ref(&ref);
+	if (r == EOK)
+		*empty = !used;
+	return r;
+}
+
+/* Fills res->refusal from the (replayed) superblock. */
+static int check_writable(edsext4_vol *v, edsext4_recovery *res)
+{
+	struct ext4_fs *fs = vol_fs(v);
+	if (!fs)
+		return EIO;
+	struct ext4_sblock *sb = &fs->sb;
+	uint32_t ro = ext4_get32(sb, features_read_only);
+	uint16_t state = ext4_get16(sb, state);
+	int journal = ext4_sb_feature_com(sb, EXT4_FCOM_HAS_JOURNAL);
+
+	res->refused_compat = ext4_get32(sb, features_compatible) & ~RW_COMPAT;
+	res->refused_incompat = ext4_get32(sb, features_incompatible) & ~RW_INCOMPAT;
+	res->refused_ro_compat = ro & ~RW_RO_COMPAT;
+	if (res->refused_compat || res->refused_incompat || res->refused_ro_compat ||
+	    (journal && ext4_get32(sb, journal_inode_number) == 0))
+		res->refusal = EDSEXT4_RW_FEATURES;
+	else if (ext4_get32(sb, rev_level) == 0 ||
+		 ext4_sb_get_blocks_cnt(sb) > v->iface.ph_bcnt * PH_BSIZE / ext4_sb_get_block_size(sb))
+		res->refusal = EDSEXT4_RW_GEOMETRY;
+	else if ((state & SB_STATE_ERROR) || v->jmap.jerrno || v->jmap.failed_commit)
+		res->refusal = EDSEXT4_RW_ERRORS;
+	else if (!(state & SB_STATE_VALID) || (v->ji.needed_recovery && !journal))
+		res->refusal = EDSEXT4_RW_NOT_CLEAN;
+	else if (ext4_get32(sb, last_orphan))
+		res->refusal = EDSEXT4_RW_ORPHANS;
+	else if (ro & RO_COMPAT_ORPHAN_PRESENT) {
+		int empty = 0;
+		int r = orphan_file_empty(v, fs, &empty);
+		if (r != EOK)
+			return r;
+		if (!empty)
+			res->refusal = EDSEXT4_RW_ORPHANS;
+	}
+	return EOK;
+}
+
+/* Clears "needs recovery" and "orphans present" in the primary superblock on the device. */
+static int clear_recovery_flags(edsext4_read_fn rd, edsext4_write_fn wr, void *ctx)
+{
+	uint8_t b[EXT4_SUPERBLOCK_SIZE];
+	struct ext4_sblock *sb = (struct ext4_sblock *)b;
+	int r = rd(ctx, EXT4_SUPERBLOCK_OFFSET, b, sizeof(b));
+	if (r)
+		return r;
+	if (!ext4_sb_check(sb)) /* includes the checksum */
+		return EUCLEAN;
+	uint32_t inc = ext4_get32(sb, features_incompatible), ro = ext4_get32(sb, features_read_only);
+	ext4_set32(sb, features_incompatible, inc & ~(uint32_t)EXT4_FINCOM_RECOVER);
+	ext4_set32(sb, features_read_only, ro & ~RO_COMPAT_ORPHAN_PRESENT);
+	if (ro & EXT4_FRO_COM_METADATA_CSUM)
+		wr_le32(b + offsetof(struct ext4_sblock, checksum),
+			ext4_crc32c(EXT4_CRC32_INIT, b, offsetof(struct ext4_sblock, checksum)));
+	return wr(ctx, EXT4_SUPERBLOCK_OFFSET, b, sizeof(b));
+}
+
+int edsext4_recover(edsext4_read_fn rd, edsext4_write_fn wr, edsext4_flush_fn flush, void *ctx,
+		    uint64_t size_bytes, edsext4_recovery *res)
+{
+	int r;
+	memset(res, 0, sizeof(*res));
+	edsext4_vol *v = edsext4_mount(rd, ctx, size_bytes, &r);
+	if (!v)
+		return r;
+	res->journal = v->ji;
+	pthread_mutex_lock(&g_lock);
+	struct ext4_fs *fs = vol_fs(v);
+	int orphan_flag = fs && ext4_sb_feature_ro_com(&fs->sb, RO_COMPAT_ORPHAN_PRESENT);
+	r = check_writable(v, res);
+	pthread_mutex_unlock(&g_lock);
+	if (r == EOK && res->refusal)
+		r = EROFS;
+	if (r == EOK && (v->ji.needed_recovery || orphan_flag)) {
+		/* Each step is durable before the next one makes it impossible to repeat. lwext4 is not
+		 * involved: its (read-only) mount is dropped below without writing. */
+		res->recovered = 1;
+		if (v->jmap.n) {
+			r = edsj_apply(&v->jg, &v->jmap, wr, ctx);
+			if (r == EOK)
+				r = flush(ctx);
+		}
+		if (r == EOK && v->jmap.active) {
+			r = edsj_mark_empty(&v->jg, &v->jmap, wr, ctx);
+			if (r == EOK)
+				r = flush(ctx);
+		}
+		if (r == EOK)
+			r = clear_recovery_flags(rd, wr, ctx);
+		if (r == EOK)
+			r = flush(ctx);
+	}
+	edsext4_umount(v);
+	return r;
+}
+
 int64_t edsext4_readlink(edsext4_vol *v, const char *path, char *buf, size_t len)
 {
 	char res[PATH_MAX_LEN], full[PATH_MAX_LEN];
@@ -542,6 +728,8 @@ int edsext4_list2(edsext4_vol *v, const char *path, int flags, edsext4_dirent_cb
 		n++;
 	}
 	ext4_dir_close(&d);
+	if (r == EOK && v->io_errors != io0)
+		r = EIO;
 
 	/* Pass 2: type/size/mtime straight from each inode (one inode read, no path lookups).
 	 * Symlinks are followed (typed as their target | EDSEXT4_F_SYMLINK); broken links,
@@ -653,5 +841,3 @@ int edsext4_space(edsext4_vol *v, uint64_t *total, uint64_t *free_bytes)
 	}
 	return r;
 }
-	if (r == EOK && v->io_errors != io0)
-		r = EIO;

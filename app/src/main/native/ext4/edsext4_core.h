@@ -54,6 +54,40 @@ typedef struct {
 void edsext4_get_journal_info(edsext4_vol *v, edsext4_journal_info *ji);
 void edsext4_umount(edsext4_vol *v);
 
+/* ---- preparing a volume for writing ----
+ *
+ * edsext4_recover() checks whether the volume may be written at all and, if it was not unmounted
+ * cleanly, replays the journal to the device (like Linux on a read-write mount). It must not be
+ * mounted at the same time. Nothing is written unless all checks pass; a clean volume is never
+ * written. Interrupted at any point (power loss, unplug), it can simply be run again: the journal
+ * is marked empty only after the replayed blocks are flushed, the recovery flag is cleared last.
+ *
+ * Returns 0, EROFS (refused, see edsext4_recovery.refusal; nothing was written), or another errno
+ * (I/O error, EUCLEAN / ENOTSUP for a journal that can't be replayed). */
+
+/* Writes exactly len bytes at off. / Makes all earlier writes durable. Return 0 or errno. */
+typedef int (*edsext4_write_fn)(void *ctx, uint64_t off, const void *buf, size_t len);
+typedef int (*edsext4_flush_fn)(void *ctx);
+
+enum {
+	EDSEXT4_RW_OK = 0,
+	EDSEXT4_RW_FEATURES,       /* ext4 features the driver can't write (see refused_*) */
+	EDSEXT4_RW_ERRORS,         /* marked as having errors, or the journal was aborted: needs e2fsck */
+	EDSEXT4_RW_NOT_CLEAN,      /* not cleanly unmounted and there is no journal to repair it with */
+	EDSEXT4_RW_ORPHANS,        /* deleted-but-open files left to release: mount on Linux once */
+	EDSEXT4_RW_GEOMETRY        /* revision 0, or larger than the device */
+};
+
+typedef struct {
+	int refusal;               /* EDSEXT4_RW_* */
+	uint32_t refused_compat, refused_incompat, refused_ro_compat;
+	int recovered;             /* the device was written: journal replayed and/or flags cleared */
+	edsext4_journal_info journal;
+} edsext4_recovery;
+
+int edsext4_recover(edsext4_read_fn rd, edsext4_write_fn wr, edsext4_flush_fn flush, void *ctx,
+		    uint64_t size_bytes, edsext4_recovery *res);
+
 /* Paths are relative to the volume root; "" or "/" is the root. Symbolic links are followed,
  * confined to the volume (absolute targets start at its root, ".." stops there; ELOOP after 40). */
 int edsext4_stat_path(edsext4_vol *v, const char *path, edsext4_stat *st);

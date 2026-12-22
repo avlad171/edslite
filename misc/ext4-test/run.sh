@@ -84,15 +84,23 @@ done
 for opts in "-t ext4" "-t ext2"; do
   img="$OUT/fimg"; rm -f "$img"; $MKE2FS -q -F $opts -d "$OUT/src" "$img" 64M
   R=$("$OUT/ext4walk" "$img" 2>&1 >/dev/null | sed -n 's/^reads=//p'); STEP=$(( R / 300 + 1 )); bad=0; runs=0
-  n=0; while [ $n -le $R ]; do
-    for mode in walk check; do
-      runs=$((runs+1))
-      if [ $mode = check ]; then EDSEXT4_FAIL_AFTER=$n ASAN_OPTIONS=exitcode=99 "$OUT/ext4walk" "$img" check < "$OUT/checks" >/dev/null 2>"$OUT/ferr"; rc=$?
-      else EDSEXT4_FAIL_AFTER=$n ASAN_OPTIONS=exitcode=99 "$OUT/ext4walk" "$img" >/dev/null 2>"$OUT/ferr"; rc=$?; fi
-      if [ $rc -ne 0 ]; then bad=$((bad+1)); [ $bad -le 3 ] && { echo "  crash at read $n ($mode, rc=$rc):"; grep -E "Assertion|assert|ERROR: AddressSanitizer|runtime error|SUMMARY" "$OUT/ferr" | head -3; }; fi
-    done
-    n=$((n+STEP))
+  # SH shards in parallel; each prints one line per run: "ok" or "crash ..."
+  SH=${JOBS:-8}; s=0
+  while [ $s -lt $SH ]; do
+    ( n=$((s*STEP)); while [ $n -le $R ]; do
+      for mode in walk check; do
+        rc=0; in=/dev/null; [ $mode = check ] && in=$OUT/checks
+        EDSEXT4_FAIL_AFTER=$n ASAN_OPTIONS=exitcode=99 "$OUT/ext4walk" "$img" $(if [ $mode = check ]; then echo check; fi) < "$in" >/dev/null 2>"$OUT/ferr.$s" || rc=$?
+        if [ $rc -eq 0 ]; then echo ok; else echo "crash at read $n ($mode, rc=$rc): $(grep -E "Assertion|assert|ERROR: AddressSanitizer|runtime error|SUMMARY" "$OUT/ferr.$s" | head -3 | tr '\n' ' ')"; fi
+      done
+      n=$((n+STEP*SH))
+    done ) > "$OUT/shard.$s" &
+    s=$((s+1))
   done
+  wait
+  runs=$(cat "$OUT"/shard.* | wc -l | tr -d ' '); bad=$(cat "$OUT"/shard.* | grep -c "^crash" || true)
+  cat "$OUT"/shard.* | grep "^crash" | head -3 || true
+  [ "$runs" -eq $(( (R / STEP + 1) * 2 )) ] || { echo "FAIL [$opts] only $runs runs"; fail=1; }
   if [ $bad -eq 0 ]; then echo "OK   [$opts] I/O error injection: $runs runs over $R reads, no crashes"; else echo "FAIL [$opts] I/O error injection: $bad of $runs runs crashed"; fail=1; fi
 done
 # Must never write: image hash unchanged after walk

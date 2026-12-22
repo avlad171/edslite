@@ -77,6 +77,7 @@ typedef struct {
 	uint64_t *jsorted;   /* the journal's own blocks, sorted: never a replay target */
 	/* scan result */
 	uint32_t end_tid;
+	int failed_commit;
 	/* revokes */
 	revoke_rec *rv;
 	size_t nrv, caprv;
@@ -326,14 +327,17 @@ static int do_pass(jstate *s, int pass)
 				if (s->csum)
 					ok = commit_csum_ok(s, s->buf);
 				else if (v1) {
-					uint8_t ctype = s->buf[12], csize = s->buf[13];
 					/* Like Linux: either the right checksum, or none at all (all fields 0). */
-					ok = ctype == CRC32_CHKSUM && csize == 4 && be32(s->buf + 0x10) == crc;
+					uint8_t ctype = s->buf[12], csize = s->buf[13];
+					uint32_t found = be32(s->buf + 0x10);
+					ok = (ctype == CRC32_CHKSUM && csize == 4 && found == crc) ||
+					     (ctype == 0 && csize == 0 && found == 0);
 				}
 				crc = 0xFFFFFFFFU;
 				if (!ok) {
 					/* This transaction is not complete: the log ends before it. */
 					s->end_tid = tid;
+					s->failed_commit = 1;
 					end_found = 1;
 					break;
 				}
@@ -450,6 +454,8 @@ int edsj_load(const edsj_geom *g, edsj_map *map)
 	s.start = be32(b + 0x1C);
 	if (s.maxlen > g->njblocks || s.first < 1 || s.first >= s.maxlen) { r = EUCLEAN; goto out; }
 	map->first_tid = map->end_tid = s.sequence;
+	map->jerrno = be32(b + 0x20);
+	map->active = s.start != 0;
 	if (s.start == 0)
 		goto out; /* clean */
 	if (s.start < s.first || s.start >= s.maxlen) { r = EUCLEAN; goto out; }
@@ -495,6 +501,7 @@ int edsj_load(const edsj_geom *g, edsj_map *map)
 		r = finish_entries(&s, map);
 	if (!r) {
 		map->end_tid = s.end_tid;
+		map->failed_commit = s.failed_commit;
 		map->transactions = s.end_tid - s.sequence;
 		map->revoked = s.revoked;
 		map->log_blocks_scanned = s.scanned;
