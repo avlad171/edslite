@@ -221,6 +221,10 @@ public final class AndroidBulkPipe implements BulkPipe
         if (closed)
             return;
         closed = true;
+        // Releasing gives the drive back to the kernel driver, which then has the same toggle
+        // problem: its first command hangs ~20-30 s, and so does our next claimInterface().
+        if (isConnected())
+            syncToggles();
         conn.releaseInterface(c.iface);
         conn.close();
     }
