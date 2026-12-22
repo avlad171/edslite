@@ -11,6 +11,7 @@ import androidx.localbroadcastmanager.content.LocalBroadcastManager;
 import android.widget.Toast;
 
 import com.sovworks.eds.android.helpers.ExtendedFileInfoLoader;
+import com.sovworks.eds.android.helpers.StaleTempFiles;
 import com.sovworks.eds.android.providers.MainContentProvider;
 import com.sovworks.eds.android.settings.UserSettings;
 import com.sovworks.eds.crypto.SecureBuffer;
@@ -138,6 +139,7 @@ public class EdsApplicationBase extends android.app.Application
 		}
 		init(us);
 		Logger.debug("Android sdk version is " + Build.VERSION.SDK_INT);
+		StaleTempFiles.wipeAtStartup(getApplicationContext());
 	}
 
 	public synchronized static SecureBuffer getMasterPassword()
