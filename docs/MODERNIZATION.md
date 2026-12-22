@@ -63,7 +63,8 @@ Java: `com.sovworks.eds.fs.ext4.Ext4FS`. Detected automatically inside any conta
   root, `..` stops at it, 40-link limit (ELOOP); broken links and loops are hidden from listings.
 - Not supported (mount fails cleanly with a message): `inline_data`, `casefold`, `encrypt`
   (fscrypt). These are common on Android-created ext4; desktop `mkfs.ext4` doesn't set them.
-- Journal is not replayed: an uncleanly-unmounted volume shows its last checkpointed state.
+- The journal of an uncleanly unmounted volume is replayed into memory; the device is not written
+  (`native/ext4/edsext4_journal.c`, tests in `misc/rw-test/run.sh`).
 - Tests: `misc/ext4-test/run.sh` builds the core with ASan+UBSan and compares every file of
   ext2, ext3, ext4 (4k, 1k blocks, no-csum, no-extents) images from `mke2fs -d` with the
   source tree; also asserts the image is byte-identical afterwards.

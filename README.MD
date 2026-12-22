@@ -23,7 +23,7 @@ An unofficial update of EDS Lite 2.0.0.237 (2020), not affiliated with sovworks.
 
 - Android 10 or newer, and a phone with USB host (OTG) support for USB drives.
 - LUKS2, LVM2 and ext4 are **read-only**: EDS never writes to the drive. The USB layer can only send read commands.
-- Not supported yet: LUKS1 on USB drives, ciphers other than aes-xts-plain64, LVM volume types other than linear, and the ext4 features `inline_data`, `casefold` and `encrypt`. The ext4 journal is not replayed.
+- Not supported yet: LUKS1 on USB drives, ciphers other than aes-xts-plain64, LVM volume types other than linear, and the ext4 features `inline_data`, `casefold` and `encrypt`.
 - The volume needs as much RAM as its Argon2 key slot asks for (cryptsetup's default is up to 1 GiB).
 - The app ID is still `com.sovworks.edslite`, so this build replaces the Google Play version instead of installing next to it. Uninstall that one first, or install this one in a separate user profile.
 
@@ -47,6 +47,7 @@ Debug builds include a diagnostic screen, `UsbProbeActivity`, that reads a USB d
 These desktop tests run on macOS or Linux and need no phone:
 
 - `misc/ext4-test/run.sh`: the ext4 driver, built with AddressSanitizer and UndefinedBehaviorSanitizer, against ext2/3/4 images made by `mke2fs`. Covers sparse files, symlink edge cases, and a read failure injected at every point of a full walk. Needs `e2fsprogs`.
+- `misc/rw-test/run.sh`: journal replay, power cuts and I/O errors during recovery, and LUKS2/LVM2 writes, compared with Linux (cryptsetup, LVM, e2fsck). Builds its images in a throwaway VM; needs `qemu` and `e2fsprogs`.
 - `misc/usb-test/run.sh`: the USB transport against a simulated drive with injected faults, plus damaged GPT and MBR tables.
 - `misc/luks2-test/run.sh`: crypto known-answer tests, header corruption tests, and a full unlock-and-verify run against a real LUKS2 disk.
 

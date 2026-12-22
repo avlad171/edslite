@@ -54,6 +54,12 @@ sequential raw USB read 170 MB/s.
   reference implementation (known-answer tests plus random parameters).
 - **Release build numbers.** All the figures above are from debug builds, which run Java in the
   interpreter. Measure a release build before optimizing further.
+- **Slow first command on some sticks.** On the Pixel, the scratch stick ignores the first
+  INQUIRY after Android detaches the kernel driver and hands it to the app: two 30 s CSW waits
+  (3 x 10 s) and two reset recoveries, so opening took 61 s instead of < 1 s. Try a Bulk-Only
+  reset (and clearing both endpoint halts) before the first command, or a short timeout for the
+  first INQUIRY only. Check against the SanDisk, which opens at once, so the fix doesn't slow it
+  down. Low priority: this stick may well be the only one that does it.
 - **UAS** (USB Attached SCSI, the drive's alternate setting 1): faster than Bulk-Only on USB 3,
   but much more complex. Only worth it if sequential reads turn out to be the bottleneck.
 
@@ -108,10 +114,22 @@ Prerequisites, in order:
    Matches Linux's contents before the crash and e2fsck's replay on all test images, survives I/O
    errors at every read, and differential fuzzing against e2fsck (corrupted journals). Refused:
    fast commits, external journals, unknown features, replay targets outside the file system or
-   inside the journal. `edsj_apply` / `edsj_mark_empty` (replay to disk for read-write mounts)
-   exist but aren't used or tested yet. Still to do: orphan inodes (refuse read-write while the
-   orphan list / orphan file is in use, or process it), the Java side (report "journal replayed"
-   / offer opening without it when it is refused), and re-running the journal fuzzer on Linux
+   inside the journal.
+   *Done for read-write (2026-12-22):* `edsext4_recover` (`edsext4_core.c`) decides whether a volume
+   may be written and replays its journal to the device: blocks, flush, journal marked empty,
+   flush, recovery / orphan-present flags cleared, flush. It refuses without writing anything:
+   features lwext4 can't write, error state or aborted journal, a log ending in a bad commit
+   checksum, no clean unmount without a journal, a non-empty orphan list / orphan file (an empty
+   orphan file, which every volume unplugged under a current Linux has, is fine).
+   `misc/rw-test`: contents = Linux, e2fsck clean, and after a power cut (random loss of unflushed
+   4 KiB pages) or I/O error at sampled writes a second run gives the byte-identical image. A torn
+   superblock page (512-byte sectors of one page partly written) isn't covered; Linux has the same
+   exposure. Not called from Java yet.
+   Fixed on the way: with v1 journal checksums enabled, commits without a checksum ended the replay
+   early (Linux accepts them), so committed changes were missing. Found by the journal fuzzer.
+   Still to do: release orphan inodes instead of refusing (needs the write driver), the JNI / Java
+   side (call `edsext4_recover` before a read-write mount, explain refusals, report "journal
+   replayed" / offer opening without it when it is refused), and re-running the journal fuzzer on Linux
    with LeakSanitizer (`ASAN_OPTIONS=detect_leaks=1`; not supported on macOS).
 2. **USB write path:** `WRITE(10/16)` and `SYNCHRONIZE CACHE` in `UsbMassStorage`, behind an
    explicit write mode, with the read-only allowlist staying the default. *Done:*
@@ -132,8 +150,21 @@ Prerequisites, in order:
    `misc/rw-test` writes into cryptsetup images (512 / 4096-byte sectors, LUKS2 -> LVM2) and Linux
    (cryptsetup, LVM in the VM) reads back exactly the model; header, keyslots and LVM metadata are
    byte-identical afterwards. `SourceIO` writes through a writable source (for Ext4FS later).
+   *First real-drive test done (2026-12-22):* Astro Slide 5G, 8 GB stick 8644:800b, through
+   `UsbProbeActivity --es writeTest <LUKS UUID>`: 4 MiB plus 60 unaligned writes in the last 4 MiB of
+   the volume, no retries; the phone's kernel reads the same ciphertext after EDS released the
+   stick, the pattern survives reopening, the original data was put back, header / keyslots
+   unchanged. 3.2 MB/s sequential. This stick rejects SYNCHRONIZE CACHE, so EDS can't confirm that
+   data is durable there: "safely remove" (item 5) should not promise more than the drive reports.
    Still to do: the UI / location side (a write mode for `UsbLuksLocation`, setting the USB window
-   to the LUKS data segment), and a first real-drive test on a scratch stick.
+   to the LUKS data segment); only useful once ext4 can be written.
+   Scratch stick (2026-11-26): a no-name 128 GB "USB Disk 2.0" (346d:5678, ~10 CHF; similar ones
+   have died, so expect it to fail some day and keep nothing on it). Made with
+   `misc/usb-test/guest-format-stick.sh`: GPT, 8 x 14.6 GiB; partition 1 is LUKS2 (passphrase
+   "4") with ext4, `hello.txt` and `folder/random.bin`. `misc/usb-test/probe-stick.py` passed
+   (no fake-capacity wraparound). Sequential writes are fine (46 MiB/s), but every write to a new
+   region stalls ~20 s per MiB, so write tests on it should stay local. The phone unlocks it
+   in 3.2 s.
 4. **lwext4 read-write with journaling.** Check how complete lwext4's write and journal support is
    for metadata_csum / 64bit file systems before relying on it, and test every write against
    `e2fsck -fn`. lwext4 is now upstream b2d8fe0 (2026-11-21; 81 fixes since our old copy, see
@@ -154,11 +185,16 @@ Prerequisites, in order:
      path!); `ext4_fs_init_block_bitmap` trusts bitmap / inode table locations (writes);
      extent path use-after-free / NULL after a failed `ext4_find_extent` (Aladdin-R-D b32c549).
      Fixed in antimatter (a92bae2, 386a23d, 2226a11) and Aladdin-R-D (2760ed2, b32c549).
-   - **Decision (2026-11-23): wait about a month (until ~2026-12-23)** for upstream to review and
-     merge antimatter's remaining changes, then update lwext4 again and cherry-pick from
+   - **Decision (2026-11-23, extended 2026-12-15): wait until 2027-01-15** for upstream to review and
+     merge antimatter's remaining changes (checked 2026-12-15: upstream still at b2d8fe0, nothing
+     merged since 2026-11-21, open PRs #180-#184 unanswered; likely quiet over Christmas / New Year), then update lwext4 again and cherry-pick from
      antimatter only what is still missing (first the three out-of-bounds fixes above, since
      the directory-index one affects the read-only app today). Start the lwext4 write work
      after that update, not before.
+   - `ext4_dir_entry_next` returns NULL both at the end and on a read error. Our listing now checks
+     for device errors itself (`io_errors` in `edsext4_core.c`; before, a failing drive could show a
+     partial or empty folder without an error). The write side must do the same before treating a
+     directory as empty (rmdir, rename over a directory).
    - Already covered by upstream: Aladdin-R-D / jncronin 1181cc7 (extent header bounds),
      1a58d22 and 2f5714d (geometry checks at mount), the superblock part of b32c549. Not worth
      taking: ae525c3 (a double-free workaround its author calls unsafe), 1d32b2f / 30aa26c /
