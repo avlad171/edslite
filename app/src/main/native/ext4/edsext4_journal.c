@@ -327,6 +327,7 @@ static int do_pass(jstate *s, int pass)
 					ok = commit_csum_ok(s, s->buf);
 				else if (v1) {
 					uint8_t ctype = s->buf[12], csize = s->buf[13];
+					/* Like Linux: either the right checksum, or none at all (all fields 0). */
 					ok = ctype == CRC32_CHKSUM && csize == 4 && be32(s->buf + 0x10) == crc;
 				}
 				crc = 0xFFFFFFFFU;
